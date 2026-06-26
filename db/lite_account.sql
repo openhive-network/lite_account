@@ -12,11 +12,16 @@
 -- attest_post / content_hash / same-tx lazy registration / hivemind integration are a
 -- separate topic, out of scope here.
 --
--- App-defined roles: a lite account's roles are free-form TEXT. Besides the standard
--- 'owner' + 'posting' that register_account creates (spec §A.3), an account owner can
--- introduce ANY app-defined role -- e.g. a game's 'battle' key -- with update_authority,
--- and the new role is then resolvable like any other (l2.resolve_authority(did,'battle',
--- ...)). No framework change is needed per new role; that is the extensibility point.
+-- App-defined roles + default editor keys: a lite account's roles are free-form TEXT.
+-- Besides the standard 'owner' + 'posting' that register_account creates (spec §A.3), a
+-- new role/key type (e.g. a game's 'battle' key) is declared globally with
+-- create_new_key_type, which specifies its `editor_roles` -- the roles whose authority
+-- may update that role on any account ("default editor keys", #214 / framework §6.7).
+-- update_authority honors those editors instead of always requiring owner: owner/posting
+-- stay owner-edited, but 'battle' can be edited by e.g. 'posting'. The new role then
+-- resolves like any other (l2.resolve_authority(did, 'battle', ...)). No framework change
+-- is needed per new role; that is the extensibility point. (Per-account overrides of the
+-- default editors are deferred.)
 --
 -- This is a CONSUMER of the framework (own schema/context, own loop = l2.app_main).
 -- It declares two callbacks (l2_op_authority / l2_apply); the framework driver does
@@ -101,6 +106,24 @@ BEGIN
     CONSTRAINT pk_lite_authority_account PRIMARY KEY (name, role, ref_did, valid_from)
   );
   PERFORM hive.app_register_table(__schema, 'lite_authority_account', __schema);
+
+  -- Global key-type registry. Each role/key type declares its `editor_roles`: the
+  -- roles whose authority (on the SAME account) may update that role -- the design's
+  -- "default editor keys" (#214 create_new_key_type / framework §6.7 data-driven
+  -- substitution). This is what replaces "owner gates everything": owner/posting stay
+  -- owner-edited, but an app-defined role (e.g. 'battle') can name a routine role like
+  -- 'posting' as its editor. Per-account overrides of these defaults are deferred.
+  CREATE TABLE IF NOT EXISTS lite_key_types (
+    role_name     TEXT    NOT NULL,
+    editor_roles  TEXT[]  NOT NULL,   -- roles allowed to update this role's authority
+    created_block INT     NOT NULL,
+    CONSTRAINT pk_lite_key_types PRIMARY KEY (role_name)
+  );
+  PERFORM hive.app_register_table(__schema, 'lite_key_types', __schema);
+  -- built-in roles: owner and posting are both edited only by owner (the recovery root)
+  INSERT INTO lite_key_types(role_name, editor_roles, created_block)
+    VALUES ('owner', ARRAY['owner'], 0), ('posting', ARRAY['owner'], 0)
+  ON CONFLICT (role_name) DO NOTHING;
 
   -- standardized framework dedup + receipt + multi-part buffer tables
   PERFORM l2.setup_app_tables(__schema);
@@ -193,28 +216,45 @@ $$;
 -- ---------------------------------------------------------------------------
 
 -- Authority each operation requires from the L2 signatures.
---   register_account : a creation op authorized solely by the broadcaster's L1 posting
---                      auth on the custom_json (spec §A.3 / framework §3) -> NO L2
---                      signature (zero rows). (When register_account is later sent
---                      standalone, M2 will require an L2 sig satisfying the new owner.)
---   update_authority : authorized by the account's OWN owner authority -- owner is the
---                      recovery root and gates every authority change (including adding
---                      an app-defined role). Evaluated AS OF the op's block against the
---                      authority BEFORE the change (the driver authorizes then applies).
---                      (Follow-up: allow a non-owner role like posting to manage purely
---                      app-defined roles without owner? The driver ANDs requirement
---                      rows, so an OR-policy isn't expressible here today.)
+--   register_account     : a creation op authorized solely by the broadcaster's L1
+--                          posting auth on the custom_json (spec §A.3 / framework §3) ->
+--                          NO L2 signature (zero rows). (When register_account is later
+--                          sent standalone, M2 will require an L2 sig satisfying owner.)
+--   create_new_key_type  : declares a global role/key type -> permissionless for now
+--                          (L1-broadcaster-authorized, first-come), no L2 signature.
+--                          (Governance belongs in the on-chain app/requirements registry,
+--                          framework §8B.1 -- deferred; flagged.)
+--   update_authority     : authorized by the TARGET ROLE's default editor keys -- any of
+--                          the editor_roles declared for that key type, on the same
+--                          account (an OR group). owner/posting are owner-edited; an
+--                          app-defined role uses whatever editors it declared. Evaluated
+--                          AS OF the op's block against the authority BEFORE the change.
 CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
-RETURNS TABLE(account TEXT, role TEXT)
+RETURNS TABLE(account TEXT, role TEXT, alt_group INT)
 LANGUAGE plpgsql
 STABLE
 SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
+DECLARE
+  __editors TEXT[];
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     RETURN;   -- no L2 signature required (L1-broadcaster-authorized)
+
+  ELSIF _op->>'method' = 'create_new_key_type' THEN
+    RETURN;   -- no L2 signature required (permissionless, first-come)
+
   ELSIF _op->>'method' = 'update_authority' THEN
-    RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'name'), 'owner'::TEXT;
+    SELECT kt.editor_roles INTO __editors
+    FROM lite_key_types kt WHERE kt.role_name = _op->'args'->>'role';
+    IF __editors IS NULL THEN
+      RAISE EXCEPTION 'lite_account: update_authority for unknown key type %', _op->'args'->>'role';
+    END IF;
+    -- any one of the editor roles (on this account) suffices -> a single OR-group (0)
+    RETURN QUERY
+      SELECT 'did:lite:' || (_op->'args'->>'name'), er, 0
+      FROM unnest(__editors) AS er;
+
   ELSE
     RAISE EXCEPTION 'unknown lite_account method: %', _op->>'method';
   END IF;
@@ -229,8 +269,9 @@ VOLATILE
 SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
 DECLARE
-  __name TEXT;
-  __role TEXT;
+  __name    TEXT;
+  __role    TEXT;
+  __editors TEXT[];
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     __name := _op->'args'->>'name';
@@ -244,6 +285,23 @@ BEGIN
     PERFORM store_authority(__name, 'owner',   _op->'args'->'owner',   _block_num);
     PERFORM store_authority(__name, 'posting', _op->'args'->'posting', _block_num);
 
+  ELSIF _op->>'method' = 'create_new_key_type' THEN
+    __role := _op->'args'->>'role';
+    -- role grammar: a role/key-type name (lowercase, <= 32 chars)
+    IF __role IS NULL OR __role !~ '^[a-z][a-z0-9_]{0,31}$' THEN
+      RAISE EXCEPTION 'lite_account: invalid role %', __role;
+    END IF;
+    __editors := ARRAY(SELECT jsonb_array_elements_text(COALESCE(_op->'args'->'editor_roles', '[]'::jsonb)));
+    IF array_length(__editors, 1) IS NULL THEN
+      RAISE EXCEPTION 'lite_account: key type % declares no editor_roles', __role;
+    END IF;
+    IF EXISTS (SELECT 1 FROM unnest(__editors) AS er WHERE er !~ '^[a-z][a-z0-9_]{0,31}$') THEN
+      RAISE EXCEPTION 'lite_account: key type % has an invalid editor role', __role;
+    END IF;
+    -- first-come: a PK conflict on an already-declared key type => rejected
+    INSERT INTO lite_key_types(role_name, editor_roles, created_block)
+      VALUES (__role, __editors, _block_num);
+
   ELSIF _op->>'method' = 'update_authority' THEN
     __name := _op->'args'->>'name';
     __role := _op->'args'->>'role';
@@ -251,12 +309,13 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM lite_accounts WHERE name = __name) THEN
       RAISE EXCEPTION 'lite_account: update_authority for unknown account %', __name;
     END IF;
-    -- role grammar: a standard or app-defined role name (lowercase, <= 32 chars). This
-    -- can create a NEW app-defined role (e.g. 'battle') or rotate an existing one.
-    IF __role IS NULL OR __role !~ '^[a-z][a-z0-9_]{0,31}$' THEN
-      RAISE EXCEPTION 'lite_account: invalid role %', __role;
+    -- the role must be a declared key type (so its default editor keys are known; the
+    -- authorization in l2_op_authority already required this)
+    IF NOT EXISTS (SELECT 1 FROM lite_key_types WHERE role_name = __role) THEN
+      RAISE EXCEPTION 'lite_account: update_authority for unknown key type %', __role;
     END IF;
-    -- re-version (name, role) at this block from the supplied authority
+    -- re-version (name, role) at this block from the supplied authority (this also
+    -- creates the per-account authority the first time the role is set on the account)
     PERFORM store_authority(__name, __role, _op->'args'->'authority', _block_num);
   END IF;
 END

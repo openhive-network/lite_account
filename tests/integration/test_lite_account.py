@@ -105,6 +105,16 @@ def update_authority_op(name: str, role: str, auth: dict) -> dict:
     return {"method": "update_authority", "args": {"name": name, "role": role, "authority": auth}}
 
 
+def create_key_type_op(role: str, editor_roles: list[str]) -> dict:
+    return {"method": "create_new_key_type", "args": {"role": role, "editor_roles": editor_roles}}
+
+
+def unsigned_tx(operations: list, expiration: str) -> dict:
+    """An L2 tx with no signature (L1-broadcaster-authorized ops: register_account,
+    create_new_key_type)."""
+    return {**l2_signed_fields(APP, operations, expiration), "signatures": []}
+
+
 def signer(wallet):
     """sign_digest(digest_hex, public_key) -> signature_hex via the wallet's beekeeper.
     The matching private key must already be imported into `wallet`."""
@@ -196,6 +206,7 @@ def test_lite_account_authority(haf_node):
     solo_post = tt.Account("solo", secret="posting")
     solo_post2 = tt.Account("solo", secret="posting2")   # rotated-in posting key
     battle_key = tt.Account("solo", secret="battle")     # app-defined 'battle' role key
+    battle_key2 = tt.Account("solo", secret="battle2")   # owner's rejected battle change
     ms1, ms2 = tt.Account("mskey", secret="k1"), tt.Account("mskey", secret="k2")
     deleg_owner = tt.Account("deleg", secret="owner")
     stranger = tt.Account("stranger")
@@ -270,57 +281,66 @@ def test_lite_account_authority(haf_node):
     assert resolve(session, "did:lite:nope", "posting", [solo_post.public_key], head) is False
 
     # ----------------------------------------------------------------------- #
-    # update_authority: owner-signed authority changes (rotation, app-defined role)
+    # update_authority + default editor keys: who may edit a role is data-driven, not
+    # "owner gates everything". A new 'battle' key type declares posting as its editor,
+    # so the routine posting key (not owner) manages battle keys -- while owner/posting
+    # stay owner-edited.
     # ----------------------------------------------------------------------- #
     before_update = head   # registration-era block: the original posting key is valid here
     sign = signer(wallet)
 
-    # owner rotates soloacct's posting key solo_post -> solo_post2
-    broadcast(signed_tx(session,
-                        sign, [update_authority_op("soloacct", "posting", authority([solo_post2.public_key]))],
+    # 1. declare the 'battle' key type, editable by the 'posting' role (permissionless)
+    broadcast(unsigned_tx([create_key_type_op("battle", ["posting"])], future_iso(init_node)))
+
+    # 2. the POSTING key (battle's declared editor, NOT owner) sets soloacct's battle key
+    broadcast(signed_tx(session, sign,
+                        [update_authority_op("soloacct", "battle", authority([battle_key.public_key]))],
+                        future_iso(init_node), [solo_post.public_key]))
+
+    # 3. OWNER is NOT a declared editor of 'battle' -> may not change it (data-driven)
+    broadcast(signed_tx(session, sign,
+                        [update_authority_op("soloacct", "battle", authority([battle_key2.public_key]))],
                         future_iso(init_node), [solo_owner.public_key]))
 
-    # owner introduces an app-defined 'battle' role (a NEW key type, no framework change)
-    broadcast(signed_tx(session,
-                        sign, [update_authority_op("soloacct", "battle", authority([battle_key.public_key]))],
+    # 4. POSTING may NOT edit the 'posting' role (its editor is owner) -> auth_failed
+    broadcast(signed_tx(session, sign,
+                        [update_authority_op("soloacct", "posting", authority([stranger.public_key]))],
+                        future_iso(init_node), [solo_post.public_key]))
+
+    # 5. OWNER rotates the posting key solo_post -> solo_post2 (owner edits posting)
+    broadcast(signed_tx(session, sign,
+                        [update_authority_op("soloacct", "posting", authority([solo_post2.public_key]))],
                         future_iso(init_node), [solo_owner.public_key]))
 
-    # NON-owner (the posting key) tries to change 'battle' -> must fail (owner-gated)
-    broadcast(signed_tx(session,
-                        sign, [update_authority_op("soloacct", "battle", authority([stranger.public_key]))],
-                        future_iso(init_node), [solo_post2.public_key]))
-
-    # owner-signed but with an invalid role name -> passes authorization, then l2_apply
-    # rejects it (terminal 'rejected', the batch is not aborted)
-    broadcast(signed_tx(session,
-                        sign, [update_authority_op("soloacct", "Bad Role", authority([stranger.public_key]))],
-                        future_iso(init_node), [solo_owner.public_key]))
+    # 6. re-declaring an existing key type is first-come -> rejected
+    broadcast(unsigned_tx([create_key_type_op("battle", ["owner"])], future_iso(init_node)))
 
     init_node.wait_number_of_blocks(3)
     head2 = init_node.get_last_block_number()
     haf_node.wait_for_block_with_number(head2)
     drive_to_head(haf_node, head2)
 
-    # rotation is block-versioned: new key valid now, old key no longer; and AS OF the
-    # pre-rotation block the old key was valid (temporal time-travel preserved).
+    # default editor keys honored: posting (battle's editor) set battle to battle_key;
+    # owner's attempt (not an editor) did NOT take effect.
+    assert resolve(session, "did:lite:soloacct", "battle", [battle_key.public_key], head2) is True
+    assert resolve(session, "did:lite:soloacct", "battle", [battle_key2.public_key], head2) is False
+    # a key from one role doesn't satisfy another (battle != posting != owner)
+    assert resolve(session, "did:lite:soloacct", "battle", [solo_post2.public_key], head2) is False
+
+    # posting rotation is block-versioned: new key valid now, old key no longer; and AS OF
+    # the pre-rotation block the old key was valid (temporal time-travel preserved).
     assert resolve(session, "did:lite:soloacct", "posting", [solo_post2.public_key], head2) is True
     assert resolve(session, "did:lite:soloacct", "posting", [solo_post.public_key], head2) is False
     assert resolve(session, "did:lite:soloacct", "posting", [solo_post.public_key], before_update) is True
     assert resolve(session, "did:lite:soloacct", "posting", [solo_post2.public_key], before_update) is False
-
-    # the app-defined 'battle' role resolves like any other role...
-    assert resolve(session, "did:lite:soloacct", "battle", [battle_key.public_key], head2) is True
-    # ...and the non-owner attempt to change it did NOT take effect (still battle_key)
-    assert resolve(session, "did:lite:soloacct", "battle", [stranger.public_key], head2) is False
-    # a key from one role doesn't satisfy another (battle != posting != owner)
-    assert resolve(session, "did:lite:soloacct", "battle", [solo_post2.public_key], head2) is False
     assert resolve(session, "did:lite:soloacct", "owner", [solo_owner.public_key], head2) is True
 
-    # receipts for this phase: 2 applied (rotate + add battle), 1 auth_failed (non-owner
-    # battle change), 1 rejected (invalid role name)
+    # receipts for this phase: 3 applied (create battle type, posting-sets-battle, owner-
+    # rotates-posting), 2 auth_failed (owner-edits-battle, posting-edits-posting), 1
+    # rejected (re-declare existing key type)
     phase2 = [r[0] for r in session.execute(text(
         "SELECT status FROM lite_account.l2_receipts WHERE block_num > :b ORDER BY l1_op_id"),
         {"b": head}).fetchall()]
-    assert phase2.count("applied") == 2, phase2
-    assert phase2.count("auth_failed") == 1, phase2
+    assert phase2.count("applied") == 3, phase2
+    assert phase2.count("auth_failed") == 2, phase2
     assert phase2.count("rejected") == 1, phase2
