@@ -165,7 +165,7 @@ def test_lite_account_authority(haf_node):
     # lite-account keys (only their STM public keys are needed; no signing in M1)
     solo_owner = tt.Account("solo", secret="owner")
     solo_post = tt.Account("solo", secret="posting")
-    ms1, ms2 = tt.Account("ms", secret="k1"), tt.Account("ms", secret="k2")
+    ms1, ms2 = tt.Account("mskey", secret="k1"), tt.Account("mskey", secret="k2")
     deleg_owner = tt.Account("deleg", secret="owner")
     stranger = tt.Account("stranger")
 
