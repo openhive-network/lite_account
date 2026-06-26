@@ -107,12 +107,15 @@ BEGIN
   );
   PERFORM hive.app_register_table(__schema, 'lite_authority_account', __schema);
 
-  -- Global key-type registry. Each role/key type declares its `editor_roles`: the
-  -- roles whose authority (on the SAME account) may update that role -- the design's
+  -- Global key-type registry for APP-DEFINED roles. Each declares its `editor_roles`:
+  -- the roles whose authority (on the SAME account) may update that role -- the design's
   -- "default editor keys" (#214 create_new_key_type / framework §6.7 data-driven
-  -- substitution). This is what replaces "owner gates everything": owner/posting stay
-  -- owner-edited, but an app-defined role (e.g. 'battle') can name a routine role like
-  -- 'posting' as its editor. Per-account overrides of these defaults are deferred.
+  -- substitution). This is what replaces "owner gates everything": the built-in
+  -- owner/posting roles stay owner-edited (handled in editor_roles_for, not stored here
+  -- -- a registered table cannot be seeded at install), and an app-defined role (e.g.
+  -- 'battle') can name a routine role like 'posting' as its editor. Per-account overrides
+  -- of these defaults are deferred. Registered, so a forked-away create_new_key_type is
+  -- rewound; rows are written only by l2_apply during block processing.
   CREATE TABLE IF NOT EXISTS lite_key_types (
     role_name     TEXT    NOT NULL,
     editor_roles  TEXT[]  NOT NULL,   -- roles allowed to update this role's authority
@@ -120,10 +123,6 @@ BEGIN
     CONSTRAINT pk_lite_key_types PRIMARY KEY (role_name)
   );
   PERFORM hive.app_register_table(__schema, 'lite_key_types', __schema);
-  -- built-in roles: owner and posting are both edited only by owner (the recovery root)
-  INSERT INTO lite_key_types(role_name, editor_roles, created_block)
-    VALUES ('owner', ARRAY['owner'], 0), ('posting', ARRAY['owner'], 0)
-  ON CONFLICT (role_name) DO NOTHING;
 
   -- standardized framework dedup + receipt + multi-part buffer tables
   PERFORM l2.setup_app_tables(__schema);
@@ -134,6 +133,22 @@ END
 $$;
 
 CREATE INDEX IF NOT EXISTS idx_lite_authority_key_pubkey ON lite_authority_key (public_key);
+
+-- The default editor keys for a role: which roles may update its authority. The built-in
+-- owner/posting roles are owner-edited (not stored -- a registered table can't be seeded
+-- at install); app-defined roles use the editor_roles they declared via
+-- create_new_key_type. Returns NULL for an unknown (never-declared) role.
+CREATE OR REPLACE FUNCTION editor_roles_for(_role TEXT)
+RETURNS TEXT[]
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  SELECT CASE
+    WHEN _role IN ('owner', 'posting') THEN ARRAY['owner']
+    ELSE (SELECT editor_roles FROM lite_key_types WHERE role_name = _role)
+  END;
+$$;
 
 -- ---------------------------------------------------------------------------
 -- Authority parsing: write one §6.3 authority object as the (name, role) version
@@ -245,8 +260,7 @@ BEGIN
     RETURN;   -- no L2 signature required (permissionless, first-come)
 
   ELSIF _op->>'method' = 'update_authority' THEN
-    SELECT kt.editor_roles INTO __editors
-    FROM lite_key_types kt WHERE kt.role_name = _op->'args'->>'role';
+    __editors := editor_roles_for(_op->'args'->>'role');
     IF __editors IS NULL THEN
       RAISE EXCEPTION 'lite_account: update_authority for unknown key type %', _op->'args'->>'role';
     END IF;
@@ -291,6 +305,10 @@ BEGIN
     IF __role IS NULL OR __role !~ '^[a-z][a-z0-9_]{0,31}$' THEN
       RAISE EXCEPTION 'lite_account: invalid role %', __role;
     END IF;
+    -- the built-in roles are reserved (owner-edited; not redefinable)
+    IF __role IN ('owner', 'active', 'posting', 'memo') THEN
+      RAISE EXCEPTION 'lite_account: role % is reserved', __role;
+    END IF;
     __editors := ARRAY(SELECT jsonb_array_elements_text(COALESCE(_op->'args'->'editor_roles', '[]'::jsonb)));
     IF array_length(__editors, 1) IS NULL THEN
       RAISE EXCEPTION 'lite_account: key type % declares no editor_roles', __role;
@@ -309,9 +327,9 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM lite_accounts WHERE name = __name) THEN
       RAISE EXCEPTION 'lite_account: update_authority for unknown account %', __name;
     END IF;
-    -- the role must be a declared key type (so its default editor keys are known; the
-    -- authorization in l2_op_authority already required this)
-    IF NOT EXISTS (SELECT 1 FROM lite_key_types WHERE role_name = __role) THEN
+    -- the role must be a built-in or a declared key type (so its default editor keys are
+    -- known; the authorization in l2_op_authority already required this)
+    IF editor_roles_for(__role) IS NULL THEN
       RAISE EXCEPTION 'lite_account: update_authority for unknown key type %', __role;
     END IF;
     -- re-version (name, role) at this block from the supplied authority (this also
