@@ -101,6 +101,33 @@ def register_tx(name: str, owner: dict, posting: dict, expiration: str) -> dict:
     return {**sf, "signatures": []}
 
 
+def update_authority_op(name: str, role: str, auth: dict) -> dict:
+    return {"method": "update_authority", "args": {"name": name, "role": role, "authority": auth}}
+
+
+def signer(wallet):
+    """sign_digest(digest_hex, public_key) -> signature_hex via the wallet's beekeeper.
+    The matching private key must already be imported into `wallet`."""
+    from test_tools.__private.user_handles.get_implementation import get_implementation
+    from test_tools.__private.wallet.wallet import Wallet
+    beekeeper_wallet = get_implementation(wallet, Wallet).beekeeper_wallet
+
+    def _sign(digest_hex: str, public_key: str) -> str:
+        return beekeeper_wallet.sign_digest(sig_digest=digest_hex, key=public_key)
+    return _sign
+
+
+def signed_tx(session, sign, operations: list, expiration: str, signing_keys: list[str]) -> dict:
+    """Build an L2 tx signed over its digest (computed by the same HAF C function the
+    verifier uses, so signer and verifier agree on chain_id by construction)."""
+    sf = l2_signed_fields(APP, operations, expiration)
+    digest = session.execute(
+        text("SELECT encode(hive.l2_transaction_digest(CAST(:sf AS jsonb), NULL), 'hex')"),
+        {"sf": json.dumps(sf)},
+    ).scalar()
+    return {**sf, "signatures": [sign(digest, pk) for pk in signing_keys]}
+
+
 def future_iso(node, minutes: int = 30) -> str:
     head_time = tt.Time.parse(node.api.database.get_dynamic_global_properties().time)
     return tt.Time.serialize(head_time + tt.Time.minutes(minutes),
@@ -117,7 +144,7 @@ def resolve(session, did: str, role: str, stm_keys: list[str], block: int) -> bo
     return session.execute(
         text("""
             SELECT l2.resolve_authority(
-                :did, CAST(:role AS l2.authority_role),
+                :did, :role,
                 (SELECT COALESCE(array_agg(hive.l2_pubkey_to_bytea(k)), '{}')
                  FROM unnest(CAST(:keys AS text[])) AS k),
                 :blk)
@@ -162,12 +189,18 @@ def test_lite_account_authority(haf_node):
                                         l1deleg_owner.public_key, l1deleg_owner.public_key,
                                         l1deleg.public_key, l1deleg_owner.public_key)
 
-    # lite-account keys (only their STM public keys are needed; no signing in M1)
+    # lite-account keys. register_account needs no signature (public keys only); the
+    # update_authority phase below signs with the lite OWNER key, so import the owner
+    # private keys into the wallet's beekeeper.
     solo_owner = tt.Account("solo", secret="owner")
     solo_post = tt.Account("solo", secret="posting")
+    solo_post2 = tt.Account("solo", secret="posting2")   # rotated-in posting key
+    battle_key = tt.Account("solo", secret="battle")     # app-defined 'battle' role key
     ms1, ms2 = tt.Account("mskey", secret="k1"), tt.Account("mskey", secret="k2")
     deleg_owner = tt.Account("deleg", secret="owner")
     stranger = tt.Account("stranger")
+    for acct in (solo_owner, solo_post, solo_post2):
+        wallet.api.import_key(acct.private_key)
 
     def broadcast(tx: dict):
         op = CustomJsonOperation(required_auths=[], required_posting_auths=[relay],
@@ -235,3 +268,59 @@ def test_lite_account_authority(haf_node):
 
     # --- a non-existent lite account never resolves ---
     assert resolve(session, "did:lite:nope", "posting", [solo_post.public_key], head) is False
+
+    # ----------------------------------------------------------------------- #
+    # update_authority: owner-signed authority changes (rotation, app-defined role)
+    # ----------------------------------------------------------------------- #
+    before_update = head   # registration-era block: the original posting key is valid here
+    sign = signer(wallet)
+
+    # owner rotates soloacct's posting key solo_post -> solo_post2
+    broadcast(signed_tx(session,
+                        sign, [update_authority_op("soloacct", "posting", authority([solo_post2.public_key]))],
+                        future_iso(init_node), [solo_owner.public_key]))
+
+    # owner introduces an app-defined 'battle' role (a NEW key type, no framework change)
+    broadcast(signed_tx(session,
+                        sign, [update_authority_op("soloacct", "battle", authority([battle_key.public_key]))],
+                        future_iso(init_node), [solo_owner.public_key]))
+
+    # NON-owner (the posting key) tries to change 'battle' -> must fail (owner-gated)
+    broadcast(signed_tx(session,
+                        sign, [update_authority_op("soloacct", "battle", authority([stranger.public_key]))],
+                        future_iso(init_node), [solo_post2.public_key]))
+
+    # owner-signed but with an invalid role name -> passes authorization, then l2_apply
+    # rejects it (terminal 'rejected', the batch is not aborted)
+    broadcast(signed_tx(session,
+                        sign, [update_authority_op("soloacct", "Bad Role", authority([stranger.public_key]))],
+                        future_iso(init_node), [solo_owner.public_key]))
+
+    init_node.wait_number_of_blocks(3)
+    head2 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head2)
+    drive_to_head(haf_node, head2)
+
+    # rotation is block-versioned: new key valid now, old key no longer; and AS OF the
+    # pre-rotation block the old key was valid (temporal time-travel preserved).
+    assert resolve(session, "did:lite:soloacct", "posting", [solo_post2.public_key], head2) is True
+    assert resolve(session, "did:lite:soloacct", "posting", [solo_post.public_key], head2) is False
+    assert resolve(session, "did:lite:soloacct", "posting", [solo_post.public_key], before_update) is True
+    assert resolve(session, "did:lite:soloacct", "posting", [solo_post2.public_key], before_update) is False
+
+    # the app-defined 'battle' role resolves like any other role...
+    assert resolve(session, "did:lite:soloacct", "battle", [battle_key.public_key], head2) is True
+    # ...and the non-owner attempt to change it did NOT take effect (still battle_key)
+    assert resolve(session, "did:lite:soloacct", "battle", [stranger.public_key], head2) is False
+    # a key from one role doesn't satisfy another (battle != posting != owner)
+    assert resolve(session, "did:lite:soloacct", "battle", [solo_post2.public_key], head2) is False
+    assert resolve(session, "did:lite:soloacct", "owner", [solo_owner.public_key], head2) is True
+
+    # receipts for this phase: 2 applied (rotate + add battle), 1 auth_failed (non-owner
+    # battle change), 1 rejected (invalid role name)
+    phase2 = [r[0] for r in session.execute(text(
+        "SELECT status FROM lite_account.l2_receipts WHERE block_num > :b ORDER BY l1_op_id"),
+        {"b": head}).fetchall()]
+    assert phase2.count("applied") == 2, phase2
+    assert phase2.count("auth_failed") == 1, phase2
+    assert phase2.count("rejected") == 1, phase2

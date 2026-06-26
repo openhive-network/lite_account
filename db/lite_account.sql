@@ -6,10 +6,17 @@
 -- model as L1 accounts: per-role weight_threshold + weighted key members + weighted
 -- account members that may delegate to any account type (recursive, cross-type).
 --
--- M1 scope (authority layer first): the `register_account` op + temporal lite
--- authority tables + the `lite` resolver registered with the framework, exercised
--- through l2.resolve_authority. attest_post / content_hash / same-tx lazy
--- registration / hivemind integration are deferred to M2.
+-- Scope (authority layer): the `register_account` and `update_authority` ops +
+-- temporal lite authority tables + the `lite` resolver registered with the framework,
+-- exercised through l2.resolve_authority. Roles are app-extensible (see below).
+-- attest_post / content_hash / same-tx lazy registration / hivemind integration are a
+-- separate topic, out of scope here.
+--
+-- App-defined roles: a lite account's roles are free-form TEXT. Besides the standard
+-- 'owner' + 'posting' that register_account creates (spec §A.3), an account owner can
+-- introduce ANY app-defined role -- e.g. a game's 'battle' key -- with update_authority,
+-- and the new role is then resolvable like any other (l2.resolve_authority(did,'battle',
+-- ...)). No framework change is needed per new role; that is the extensibility point.
 --
 -- This is a CONSUMER of the framework (own schema/context, own loop = l2.app_main).
 -- It declares two callbacks (l2_op_authority / l2_apply); the framework driver does
@@ -50,14 +57,18 @@ BEGIN
   -- Temporal authority tables, mirroring the framework's L1 store but keyed by the
   -- lite NAME (lite accounts are not in hive.accounts_view). Block-versioned
   -- closed-open intervals [valid_from, valid_to); current rows have valid_to = NULL.
-  -- Roles reuse l2.authority_role; lite accounts use 'owner' + 'posting' (spec §A.3).
+  --
+  -- role is free-form TEXT, not the L1 authority_role enum: lite accounts carry the
+  -- standard 'owner' + 'posting' (spec §A.3) AND any app-defined role (e.g. a game's
+  -- 'battle' key role), introduced/rotated via update_authority. This is what makes
+  -- lite-account key types app-extensible without a framework type change.
 
   -- weight_threshold per (name, role)
   CREATE TABLE IF NOT EXISTS lite_authority_threshold (
-    name             TEXT            NOT NULL,
-    role             l2.authority_role NOT NULL,
-    weight_threshold INT             NOT NULL,
-    valid_from       INT             NOT NULL,
+    name             TEXT  NOT NULL,
+    role             TEXT  NOT NULL,
+    weight_threshold INT   NOT NULL,
+    valid_from       INT   NOT NULL,
     valid_to         INT,
     CONSTRAINT pk_lite_authority_threshold PRIMARY KEY (name, role, valid_from)
   );
@@ -66,12 +77,12 @@ BEGIN
   -- direct key members. member_type is the polymorphic proof type (spec §6.6); M1
   -- supports 'secp256k1' (stored as the 33-byte compressed pubkey, like the L1 store).
   CREATE TABLE IF NOT EXISTS lite_authority_key (
-    name         TEXT            NOT NULL,
-    role         l2.authority_role NOT NULL,
-    member_type  TEXT            NOT NULL,   -- 'secp256k1' (others later)
-    public_key   BYTEA           NOT NULL,   -- 33-byte compressed secp256k1 pubkey
-    weight       INT             NOT NULL,
-    valid_from   INT             NOT NULL,
+    name         TEXT   NOT NULL,
+    role         TEXT   NOT NULL,
+    member_type  TEXT   NOT NULL,   -- 'secp256k1' (others later)
+    public_key   BYTEA  NOT NULL,   -- 33-byte compressed secp256k1 pubkey
+    weight       INT    NOT NULL,
+    valid_from   INT    NOT NULL,
     valid_to     INT,
     CONSTRAINT pk_lite_authority_key PRIMARY KEY (name, role, member_type, public_key, valid_from)
   );
@@ -81,11 +92,11 @@ BEGIN
   -- or a bare L1 name). Resolution recurses through l2.resolve_authority (the
   -- dispatcher), so a lite account may delegate to an L1 account or another lite one.
   CREATE TABLE IF NOT EXISTS lite_authority_account (
-    name        TEXT            NOT NULL,
-    role        l2.authority_role NOT NULL,
-    ref_did     TEXT            NOT NULL,   -- the delegated-to account's DID / bare name
-    weight      INT             NOT NULL,
-    valid_from  INT             NOT NULL,
+    name        TEXT  NOT NULL,
+    role        TEXT  NOT NULL,
+    ref_did     TEXT  NOT NULL,   -- the delegated-to account's DID / bare name
+    weight      INT   NOT NULL,
+    valid_from  INT   NOT NULL,
     valid_to    INT,
     CONSTRAINT pk_lite_authority_account PRIMARY KEY (name, role, ref_did, valid_from)
   );
@@ -102,13 +113,16 @@ $$;
 CREATE INDEX IF NOT EXISTS idx_lite_authority_key_pubkey ON lite_authority_key (public_key);
 
 -- ---------------------------------------------------------------------------
--- Authority parsing: write one §6.3 authority object into the temporal tables for
--- (name, role) effective from _block. Used by register_account (M1 creates new
--- accounts; closing prior versions belongs to a later update_authority op).
+-- Authority parsing: write one §6.3 authority object as the (name, role) version
+-- effective from _block, block-versioning the temporal tables. Any prior open version
+-- of (name, role) is closed at _block (valid_to = _block); the new members open at
+-- _block. Used for both register_account (fresh account: nothing to close) and
+-- update_authority (rotate an existing role, or introduce a new app-defined role).
+-- An as-of query for block < _block sees the old authority; for block >= _block, new.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION store_authority(
     _name  TEXT,
-    _role  l2.authority_role,
+    _role  TEXT,
     _auth  JSONB,
     _block INT
 )
@@ -132,8 +146,19 @@ BEGIN
     RAISE EXCEPTION 'lite_account: % authority has an invalid weight_threshold', _role;
   END IF;
 
+  -- close any open prior version of this (name, role) at this block
+  UPDATE lite_authority_threshold SET valid_to = _block
+    WHERE name = _name AND role = _role AND valid_to IS NULL AND valid_from < _block;
+  UPDATE lite_authority_key SET valid_to = _block
+    WHERE name = _name AND role = _role AND valid_to IS NULL AND valid_from < _block;
+  UPDATE lite_authority_account SET valid_to = _block
+    WHERE name = _name AND role = _role AND valid_to IS NULL AND valid_from < _block;
+
+  -- the new version opens at _block (DO UPDATE handles a same-block re-write)
   INSERT INTO lite_authority_threshold(name, role, weight_threshold, valid_from)
-    VALUES (_name, _role, __threshold, _block);
+    VALUES (_name, _role, __threshold, _block)
+  ON CONFLICT (name, role, valid_from) DO UPDATE
+    SET weight_threshold = EXCLUDED.weight_threshold, valid_to = NULL;
 
   FOR __ka IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'key_auths', '[]'::jsonb)) LOOP
     __type := __ka->'member'->>'type';
@@ -143,13 +168,17 @@ BEGIN
     INSERT INTO lite_authority_key(name, role, member_type, public_key, weight, valid_from)
       VALUES (_name, _role, __type,
               hive.l2_pubkey_to_bytea(__ka->'member'->>'value'),
-              (__ka->>'weight')::INT, _block);
+              (__ka->>'weight')::INT, _block)
+    ON CONFLICT (name, role, member_type, public_key, valid_from) DO UPDATE
+      SET weight = EXCLUDED.weight, valid_to = NULL;
     __n_members := __n_members + 1;
   END LOOP;
 
   FOR __aa IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'account_auths', '[]'::jsonb)) LOOP
     INSERT INTO lite_authority_account(name, role, ref_did, weight, valid_from)
-      VALUES (_name, _role, __aa->>'member', (__aa->>'weight')::INT, _block);
+      VALUES (_name, _role, __aa->>'member', (__aa->>'weight')::INT, _block)
+    ON CONFLICT (name, role, ref_did, valid_from) DO UPDATE
+      SET weight = EXCLUDED.weight, valid_to = NULL;
     __n_members := __n_members + 1;
   END LOOP;
 
@@ -163,13 +192,20 @@ $$;
 -- App callbacks — the only business logic.
 -- ---------------------------------------------------------------------------
 
--- Authority each operation requires from the L2 signatures. register_account is a
--- creation op authorized solely by the broadcaster's L1 posting auth on the
--- custom_json (spec §A.3 / framework §3), so it needs NO L2 signature => zero rows.
--- (When register_account is later sent standalone, M2 will require an L2 sig
--- satisfying the new owner to prove key possession.)
+-- Authority each operation requires from the L2 signatures.
+--   register_account : a creation op authorized solely by the broadcaster's L1 posting
+--                      auth on the custom_json (spec §A.3 / framework §3) -> NO L2
+--                      signature (zero rows). (When register_account is later sent
+--                      standalone, M2 will require an L2 sig satisfying the new owner.)
+--   update_authority : authorized by the account's OWN owner authority -- owner is the
+--                      recovery root and gates every authority change (including adding
+--                      an app-defined role). Evaluated AS OF the op's block against the
+--                      authority BEFORE the change (the driver authorizes then applies).
+--                      (Follow-up: allow a non-owner role like posting to manage purely
+--                      app-defined roles without owner? The driver ANDs requirement
+--                      rows, so an OR-policy isn't expressible here today.)
 CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
-RETURNS TABLE(account TEXT, role l2.authority_role)
+RETURNS TABLE(account TEXT, role TEXT)
 LANGUAGE plpgsql
 STABLE
 SET search_path TO lite_account, l2, hive, hafd, public
@@ -177,6 +213,8 @@ AS $$
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     RETURN;   -- no L2 signature required (L1-broadcaster-authorized)
+  ELSIF _op->>'method' = 'update_authority' THEN
+    RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'name'), 'owner'::TEXT;
   ELSE
     RAISE EXCEPTION 'unknown lite_account method: %', _op->>'method';
   END IF;
@@ -192,6 +230,7 @@ SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
 DECLARE
   __name TEXT;
+  __role TEXT;
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     __name := _op->'args'->>'name';
@@ -204,6 +243,21 @@ BEGIN
     -- the two roles (spec §A.3): a precious owner + a routine posting
     PERFORM store_authority(__name, 'owner',   _op->'args'->'owner',   _block_num);
     PERFORM store_authority(__name, 'posting', _op->'args'->'posting', _block_num);
+
+  ELSIF _op->>'method' = 'update_authority' THEN
+    __name := _op->'args'->>'name';
+    __role := _op->'args'->>'role';
+    -- the account must exist (register_account first)
+    IF NOT EXISTS (SELECT 1 FROM lite_accounts WHERE name = __name) THEN
+      RAISE EXCEPTION 'lite_account: update_authority for unknown account %', __name;
+    END IF;
+    -- role grammar: a standard or app-defined role name (lowercase, <= 32 chars). This
+    -- can create a NEW app-defined role (e.g. 'battle') or rotate an existing one.
+    IF __role IS NULL OR __role !~ '^[a-z][a-z0-9_]{0,31}$' THEN
+      RAISE EXCEPTION 'lite_account: invalid role %', __role;
+    END IF;
+    -- re-version (name, role) at this block from the supplied authority
+    PERFORM store_authority(__name, __role, _op->'args'->'authority', _block_num);
   END IF;
 END
 $$;
@@ -219,11 +273,13 @@ $$;
 -- the cycle guard.
 --
 -- Signature MUST match the framework's registered-resolver contract:
---   fn(_id TEXT, _role authority_role, _signer_keys BYTEA[], _as_of_block INT, _max_depth INT)
+--   fn(_id TEXT, _role TEXT, _signer_keys BYTEA[], _as_of_block INT, _max_depth INT)
+-- _role is free-form (an app-defined role like 'battle' resolves the same way as the
+-- standard 'owner'/'posting').
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION lite_resolve(
     _name        TEXT,
-    _role        l2.authority_role,
+    _role        TEXT,
     _signer_keys BYTEA[],
     _as_of_block INT,
     _max_depth   INT
