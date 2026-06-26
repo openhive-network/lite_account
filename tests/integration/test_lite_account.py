@@ -35,9 +35,11 @@ from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_
 from haf_local_tools.system.haf import connect_nodes
 
 # This repo's own root, and the l2_framework checkout (lite_account is a consumer of the
-# framework -- the framework must be installed first). The framework checkout location is
-# given by L2_FRAMEWORK_DIR (CI clones it; locally it defaults to a sibling directory).
-REPO_ROOT = Path(__file__).resolve().parents[2]
+# framework -- the framework must be installed first). Both come from env vars because
+# run_e2e_test.sh COPIES this test out of the repo into the HAF tree, so __file__ no
+# longer points inside this repo. LITE_ACCOUNT_DIR -> this repo; L2_FRAMEWORK_DIR -> the
+# framework checkout (CI clones it). Both default to sibling dirs for in-place local runs.
+REPO_ROOT = Path(os.getenv("LITE_ACCOUNT_DIR", Path(__file__).resolve().parents[2]))
 L2_FRAMEWORK_DIR = Path(os.getenv("L2_FRAMEWORK_DIR", REPO_ROOT.parent / "l2_framework"))
 APP = "lite_account"
 

@@ -30,6 +30,7 @@ trap cleanup EXIT
 echo "Starting testnet HAF container ($HAF_TESTNET_IMAGE) as $CONTAINER ..."
 docker run -d --name "$CONTAINER" \
   -e L2_FRAMEWORK_DIR=/l2_framework \
+  -e LITE_ACCOUNT_DIR=/lite_account \
   -v "${HAF_SRC_DIR}:/haf_src:rw" \
   -v "${L2_FRAMEWORK_DIR}:/l2_framework:ro" \
   -v "${LITE_ACCOUNT_DIR}:/lite_account:ro" \
@@ -71,6 +72,7 @@ docker exec "$CONTAINER" bash -lc '
   export BLOCK_LOG_UTIL_PATH=/home/hived/bin/block_log_util COMPRESS_BLOCK_LOG_PATH=/home/hived/bin/compress_block_log
   export DB_URL=postgresql://haf_admin@127.0.0.1:5432/haf_block_log
   export L2_FRAMEWORK_DIR=/l2_framework
+  export LITE_ACCOUNT_DIR=/lite_account
   APPS=/haf_src/tests/integration/system/applications
   cd /haf_src/tests/integration/haf-local-tools
   poetry run pytest -p no:cacheprovider -o addopts= \
