@@ -1,0 +1,297 @@
+-- lite_account — a lite-account app built on the l2_framework (issue hive/haf#214).
+--
+-- Lite accounts are L2-native accounts that are NOT L1 Hive accounts. They are
+-- identified by a DID `did:lite:<name>` (method `lite`, name globally unique in the
+-- lite namespace, instant-comment spec §A.1) and carry the SAME expressive authority
+-- model as L1 accounts: per-role weight_threshold + weighted key members + weighted
+-- account members that may delegate to any account type (recursive, cross-type).
+--
+-- M1 scope (authority layer first): the `register_account` op + temporal lite
+-- authority tables + the `lite` resolver registered with the framework, exercised
+-- through l2.resolve_authority. attest_post / content_hash / same-tx lazy
+-- registration / hivemind integration are deferred to M2.
+--
+-- This is a CONSUMER of the framework (own schema/context, own loop = l2.app_main).
+-- It declares two callbacks (l2_op_authority / l2_apply); the framework driver does
+-- the envelope/digest/expiration/dedup/recover/receipts/loop work.
+--
+-- The schema, the HAF context, the custom_json id, and the in-body `app` field are
+-- all `lite_account` (the generic driver requires them equal). The DID *method* is
+-- the separate, shorter `lite` (did:lite:<name>); the resolver is registered under it.
+
+-- ---------------------------------------------------------------------------
+-- Context + tables
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  __schema VARCHAR;
+  __is_forking BOOLEAN;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  __is_forking := COALESCE(current_setting('custom.is_forking', true), 'true')::BOOLEAN;
+
+  IF hive.app_context_exists(__schema) THEN
+    RAISE NOTICE 'Context % already exists; skipping install.', __schema;
+    RETURN;
+  END IF;
+
+  PERFORM hive.app_create_context(
+    _name => __schema, _schema => __schema, _is_forking => __is_forking
+  );
+
+  -- the lite-account registry: one row per created lite account (name uniqueness)
+  CREATE TABLE IF NOT EXISTS lite_accounts (
+    name          TEXT NOT NULL,
+    created_block INT  NOT NULL,
+    CONSTRAINT pk_lite_accounts PRIMARY KEY (name)
+  );
+  PERFORM hive.app_register_table(__schema, 'lite_accounts', __schema);
+
+  -- Temporal authority tables, mirroring the framework's L1 store but keyed by the
+  -- lite NAME (lite accounts are not in hive.accounts_view). Block-versioned
+  -- closed-open intervals [valid_from, valid_to); current rows have valid_to = NULL.
+  -- Roles reuse l2.authority_role; lite accounts use 'owner' + 'posting' (spec §A.3).
+
+  -- weight_threshold per (name, role)
+  CREATE TABLE IF NOT EXISTS lite_authority_threshold (
+    name             TEXT            NOT NULL,
+    role             l2.authority_role NOT NULL,
+    weight_threshold INT             NOT NULL,
+    valid_from       INT             NOT NULL,
+    valid_to         INT,
+    CONSTRAINT pk_lite_authority_threshold PRIMARY KEY (name, role, valid_from)
+  );
+  PERFORM hive.app_register_table(__schema, 'lite_authority_threshold', __schema);
+
+  -- direct key members. member_type is the polymorphic proof type (spec §6.6); M1
+  -- supports 'secp256k1' (stored as the 33-byte compressed pubkey, like the L1 store).
+  CREATE TABLE IF NOT EXISTS lite_authority_key (
+    name         TEXT            NOT NULL,
+    role         l2.authority_role NOT NULL,
+    member_type  TEXT            NOT NULL,   -- 'secp256k1' (others later)
+    public_key   BYTEA           NOT NULL,   -- 33-byte compressed secp256k1 pubkey
+    weight       INT             NOT NULL,
+    valid_from   INT             NOT NULL,
+    valid_to     INT,
+    CONSTRAINT pk_lite_authority_key PRIMARY KEY (name, role, member_type, public_key, valid_from)
+  );
+  PERFORM hive.app_register_table(__schema, 'lite_authority_key', __schema);
+
+  -- account members: delegate to any account type by DID (did:hive:..., did:lite:...,
+  -- or a bare L1 name). Resolution recurses through l2.resolve_authority (the
+  -- dispatcher), so a lite account may delegate to an L1 account or another lite one.
+  CREATE TABLE IF NOT EXISTS lite_authority_account (
+    name        TEXT            NOT NULL,
+    role        l2.authority_role NOT NULL,
+    ref_did     TEXT            NOT NULL,   -- the delegated-to account's DID / bare name
+    weight      INT             NOT NULL,
+    valid_from  INT             NOT NULL,
+    valid_to    INT,
+    CONSTRAINT pk_lite_authority_account PRIMARY KEY (name, role, ref_did, valid_from)
+  );
+  PERFORM hive.app_register_table(__schema, 'lite_authority_account', __schema);
+
+  -- standardized framework dedup + receipt + multi-part buffer tables
+  PERFORM l2.setup_app_tables(__schema);
+
+  -- index to find our custom_jsons quickly
+  PERFORM hive.create_custom_json_type_index(ARRAY['lite_account']);
+END
+$$;
+
+CREATE INDEX IF NOT EXISTS idx_lite_authority_key_pubkey ON lite_authority_key (public_key);
+
+-- ---------------------------------------------------------------------------
+-- Authority parsing: write one §6.3 authority object into the temporal tables for
+-- (name, role) effective from _block. Used by register_account (M1 creates new
+-- accounts; closing prior versions belongs to a later update_authority op).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION store_authority(
+    _name  TEXT,
+    _role  l2.authority_role,
+    _auth  JSONB,
+    _block INT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+DECLARE
+  __threshold INT;
+  __ka        JSONB;
+  __aa        JSONB;
+  __type      TEXT;
+  __n_members INT := 0;
+BEGIN
+  IF _auth IS NULL OR jsonb_typeof(_auth) <> 'object' THEN
+    RAISE EXCEPTION 'lite_account: % authority is not an object', _role;
+  END IF;
+  __threshold := (_auth->>'weight_threshold')::INT;
+  IF __threshold IS NULL OR __threshold < 1 THEN
+    RAISE EXCEPTION 'lite_account: % authority has an invalid weight_threshold', _role;
+  END IF;
+
+  INSERT INTO lite_authority_threshold(name, role, weight_threshold, valid_from)
+    VALUES (_name, _role, __threshold, _block);
+
+  FOR __ka IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'key_auths', '[]'::jsonb)) LOOP
+    __type := __ka->'member'->>'type';
+    IF __type <> 'secp256k1' THEN
+      RAISE EXCEPTION 'lite_account: unsupported key member type % (M1 supports secp256k1)', __type;
+    END IF;
+    INSERT INTO lite_authority_key(name, role, member_type, public_key, weight, valid_from)
+      VALUES (_name, _role, __type,
+              hive.l2_pubkey_to_bytea(__ka->'member'->>'value'),
+              (__ka->>'weight')::INT, _block);
+    __n_members := __n_members + 1;
+  END LOOP;
+
+  FOR __aa IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'account_auths', '[]'::jsonb)) LOOP
+    INSERT INTO lite_authority_account(name, role, ref_did, weight, valid_from)
+      VALUES (_name, _role, __aa->>'member', (__aa->>'weight')::INT, _block);
+    __n_members := __n_members + 1;
+  END LOOP;
+
+  IF __n_members = 0 THEN
+    RAISE EXCEPTION 'lite_account: % authority has no members', _role;
+  END IF;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- App callbacks — the only business logic.
+-- ---------------------------------------------------------------------------
+
+-- Authority each operation requires from the L2 signatures. register_account is a
+-- creation op authorized solely by the broadcaster's L1 posting auth on the
+-- custom_json (spec §A.3 / framework §3), so it needs NO L2 signature => zero rows.
+-- (When register_account is later sent standalone, M2 will require an L2 sig
+-- satisfying the new owner to prove key possession.)
+CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
+RETURNS TABLE(account TEXT, role l2.authority_role)
+LANGUAGE plpgsql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+BEGIN
+  IF _op->>'method' = 'register_account' THEN
+    RETURN;   -- no L2 signature required (L1-broadcaster-authorized)
+  ELSE
+    RAISE EXCEPTION 'unknown lite_account method: %', _op->>'method';
+  END IF;
+END
+$$;
+
+-- Apply one already-authorized operation.
+CREATE OR REPLACE FUNCTION l2_apply(_op JSONB, _block_num INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+DECLARE
+  __name TEXT;
+BEGIN
+  IF _op->>'method' = 'register_account' THEN
+    __name := _op->'args'->>'name';
+    -- name grammar: lowercase letters, digits, single internal hyphens; 3..63 chars
+    IF __name IS NULL OR __name !~ '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' THEN
+      RAISE EXCEPTION 'lite_account: invalid name %', __name;
+    END IF;
+    -- uniqueness in the global lite namespace
+    INSERT INTO lite_accounts(name, created_block) VALUES (__name, _block_num);  -- PK conflict => name_taken
+    -- the two roles (spec §A.3): a precious owner + a routine posting
+    PERFORM store_authority(__name, 'owner',   _op->'args'->'owner',   _block_num);
+    PERFORM store_authority(__name, 'posting', _op->'args'->'posting', _block_num);
+  END IF;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- The lite resolver (registered with the framework for DID method `lite`).
+--
+-- Decides whether `_signer_keys` satisfy the (lite-account `_name`, `_role`)
+-- authority AS OF `_as_of_block`, recursively. Same weighted-threshold algorithm as
+-- l2.check_authority, over the lite temporal tables; for account members it recurses
+-- through l2.resolve_authority (the dispatcher) so delegation crosses account types.
+-- _max_depth bounds the recursion (decremented before each delegated call) and is
+-- the cycle guard.
+--
+-- Signature MUST match the framework's registered-resolver contract:
+--   fn(_id TEXT, _role authority_role, _signer_keys BYTEA[], _as_of_block INT, _max_depth INT)
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION lite_resolve(
+    _name        TEXT,
+    _role        l2.authority_role,
+    _signer_keys BYTEA[],
+    _as_of_block INT,
+    _max_depth   INT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+DECLARE
+  __threshold INT;
+  __sum       INT := 0;
+  __member    RECORD;
+BEGIN
+  -- the (name, role) authority effective at _as_of_block
+  SELECT weight_threshold INTO __threshold
+  FROM lite_authority_threshold
+  WHERE name = _name AND role = _role
+    AND valid_from <= _as_of_block AND (valid_to IS NULL OR _as_of_block < valid_to);
+  IF __threshold IS NULL THEN
+    RETURN FALSE;   -- no such lite account / role at that block
+  END IF;
+
+  -- keys first (cheap, no recursion)
+  SELECT COALESCE(SUM(weight), 0) INTO __sum
+  FROM lite_authority_key
+  WHERE name = _name AND role = _role
+    AND valid_from <= _as_of_block AND (valid_to IS NULL OR _as_of_block < valid_to)
+    AND public_key = ANY(_signer_keys);
+  IF __sum >= __threshold THEN
+    RETURN TRUE;
+  END IF;
+
+  IF _max_depth <= 0 THEN
+    RETURN FALSE;   -- can't satisfy with keys, recursion budget exhausted
+  END IF;
+
+  -- account members: recurse via the dispatcher (cross-type delegation), same role
+  FOR __member IN
+    SELECT ref_did, weight FROM lite_authority_account
+    WHERE name = _name AND role = _role
+      AND valid_from <= _as_of_block AND (valid_to IS NULL OR _as_of_block < valid_to)
+  LOOP
+    IF l2.resolve_authority(__member.ref_did, _role, _signer_keys, _as_of_block, _max_depth - 1) THEN
+      __sum := __sum + __member.weight;
+      IF __sum >= __threshold THEN
+        RETURN TRUE;
+      END IF;
+    END IF;
+  END LOOP;
+
+  RETURN FALSE;
+END
+$$;
+
+-- Register the resolver so l2.resolve_authority('did:lite:<name>', ...) dispatches here.
+SELECT l2.register_resolver('lite', 'lite_account.lite_resolve');
+
+-- ---------------------------------------------------------------------------
+-- Main loop — the generic framework driver. No L1/authority dependency: this app
+-- builds its OWN authority state from its own ops, so it gates on nothing ({}).
+-- No SET search_path (must stay non-atomic for app_next_iteration's commits; it
+-- inherits the caller's path, which puts this app's schema first).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE main(IN _context hive.context_name, IN _max_block INT = NULL)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  CALL l2.app_main(_context, _max_block, ARRAY[]::hive.context_name[]);
+END
+$$;
