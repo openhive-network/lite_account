@@ -416,8 +416,11 @@ $$;
 SELECT l2.register_resolver('lite', 'lite_account.lite_resolve');
 
 -- ---------------------------------------------------------------------------
--- Main loop — the generic framework driver. No L1/authority dependency: this app
--- builds its OWN authority state from its own ops, so it gates on nothing ({}).
+-- Main loop — the generic framework driver (classic eternal CALL / bounded test form).
+-- Depends on the framework app `l2`: a lite account may delegate to an L1 account
+-- (account_auths with a did:hive member), and resolving that reads the framework's
+-- temporal L1 authority store as of the op's block -- so this app must never run
+-- ahead of `l2`; the HAF application registry (registration below) enforces that.
 -- No SET search_path (must stay non-atomic for app_next_iteration's commits; it
 -- inherits the caller's path, which puts this app's schema first).
 -- ---------------------------------------------------------------------------
@@ -425,6 +428,9 @@ CREATE OR REPLACE PROCEDURE main(IN _context hive.context_name, IN _max_block IN
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  CALL l2.app_main(_context, _max_block, ARRAY[]::hive.context_name[]);
+  CALL l2.app_main(_context, _max_block);
 END
 $$;
+
+-- Register with the HAF application registry (haf#341); per-range procedure = the
+SELECT l2.register_app('lite_account'::hive.context_name, ARRAY['l2']::hive.context_name[]);
