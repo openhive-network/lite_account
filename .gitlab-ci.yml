@@ -22,7 +22,7 @@ variables:
   # (schema `l2`, the resolver registry). Clone it for the e2e test. Point these at the
   # framework repo + a ref that contains db/resolver_registry.sql.
   L2_FRAMEWORK_PROJECT: "efrias/l2_framework"
-  L2_FRAMEWORK_COMMIT: "registry-integration"   # TODO: back to master once l2_framework!registry-integration is merged
+  L2_FRAMEWORK_COMMIT: "master"
 
 include:
 - template: Workflows/Branch-Pipelines.gitlab-ci.yml
