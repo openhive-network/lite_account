@@ -41,7 +41,10 @@ from haf_local_tools.system.haf import connect_nodes
 # framework checkout (CI clones it). Both default to sibling dirs for in-place local runs.
 REPO_ROOT = Path(os.getenv("LITE_ACCOUNT_DIR", Path(__file__).resolve().parents[2]))
 L2_FRAMEWORK_DIR = Path(os.getenv("L2_FRAMEWORK_DIR", REPO_ROOT.parent / "l2_framework"))
-APP = "lite_account"
+SCHEMA = "lite_account"   # schema / HAF context (fixed)
+# custom_json id (= in-body `app`); overridable so the test can run in a separate
+# on-chain namespace (e.g. lite_account_test), exactly as a test deployment would.
+APP = os.getenv("LITE_ACCOUNT_APP_ID", SCHEMA)
 
 
 def l2_signed_fields(app: str, operations: list, expiration: str, nonce: str | None = None,
@@ -60,7 +63,7 @@ def install_apps(haf_node) -> None:
     """Install the l2_framework (schema `l2`) then the lite_account consumer."""
     url = haf_node.database_url
     subprocess.run([str(L2_FRAMEWORK_DIR / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
-    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
+    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={APP}"], check=True)
 
 
 def _run_loop(url: str, schema: str, head: int) -> None:
@@ -75,7 +78,7 @@ def drive_to_head(haf_node, head: int) -> None:
     # framework first (so any L1 authority a lite account delegates to is current),
     # then the lite_account loop.
     _run_loop(haf_node.database_url, "l2", head)
-    _run_loop(haf_node.database_url, APP, head)
+    _run_loop(haf_node.database_url, SCHEMA, head)
 
 
 # --------------------------------------------------------------------------- #

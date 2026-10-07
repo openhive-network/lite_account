@@ -5,10 +5,12 @@
 # its authority resolver via l2.register_resolver. It also needs a HAF built with the
 # l2_framework crypto C functions (hive.l2_pubkey_to_bytea / l2_transaction_digest).
 #
-# The schema, HAF context, custom_json id, and in-body `app` field are all
-# `lite_account` (the framework's generic driver requires them equal); the resolver is
-# registered under the DID method `lite` (did:lite:<name>). The schema name is fixed
-# because the resolver registration hardcodes `lite_account.lite_resolve`.
+# The schema and HAF context are `lite_account` (fixed: the resolver registration
+# hardcodes `lite_account.lite_resolve`); the resolver is registered under the DID method
+# `lite` (did:lite:<name>). The custom_json id this installation listens on (= the
+# in-body `app` field) defaults to `lite_account` and can be overridden with --app-id so
+# a test deployment uses its own on-chain namespace (e.g. lite_account_test) and the
+# release never has to filter test data out.
 set -e
 set -o pipefail
 
@@ -21,6 +23,8 @@ print_help () {
     echo "  --port=NUMBER             PostgreSQL port (default: 5432)"
     echo "  --postgres-url=URL        Full PostgreSQL URL (overrides host/port)"
     echo "  --is_forking=TRUE/FALSE   Whether the app context is forking (default: true)"
+    echo "  --app-id=NAME             custom_json id (= in-body app) to listen on (default: lite_account);"
+    echo "                            use e.g. lite_account_test to keep test traffic out of the release namespace"
     echo "  --help"
 }
 
@@ -29,6 +33,7 @@ POSTGRES_HOST=${POSTGRES_HOST:-"haf"}
 POSTGRES_PORT=${POSTGRES_PORT:-5432}
 POSTGRES_URL=${POSTGRES_URL:-""}
 IS_FORKING=${IS_FORKING:-"true"}
+APP_ID=${APP_ID:-""}
 SCHEMA="lite_account"
 POSTGRES_APP_NAME=lite_account_install
 
@@ -38,6 +43,7 @@ while [ $# -gt 0 ]; do
     --port=*)         POSTGRES_PORT="${1#*=}" ;;
     --postgres-url=*) POSTGRES_URL="${1#*=}" ;;
     --is_forking=*)   IS_FORKING="${1#*=}" ;;
+    --app-id=*)       APP_ID="${1#*=}" ;;
     --help)           print_help; exit 0 ;;
     *) echo "ERROR: '$1' is not a valid option"; print_help; exit 1 ;;
   esac
@@ -46,13 +52,13 @@ done
 
 POSTGRES_ACCESS=${POSTGRES_URL:-"postgresql://$POSTGRES_USER@$POSTGRES_HOST:$POSTGRES_PORT/haf_block_log?application_name=${POSTGRES_APP_NAME}"}
 
-echo "Installing lite_account into schema/context '${SCHEMA}'..."
+echo "Installing lite_account into schema/context '${SCHEMA}' (custom_json id '${APP_ID:-$SCHEMA}')..."
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
-  -c "SET custom.is_forking = '$IS_FORKING'; SET SEARCH_PATH TO ${SCHEMA};" \
+  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET SEARCH_PATH TO ${SCHEMA};" \
   -f "$SRCPATH/db/lite_account.sql"
 
 echo "lite_account installed."

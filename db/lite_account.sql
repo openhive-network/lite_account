@@ -127,9 +127,33 @@ BEGIN
   -- standardized framework dedup + receipt + multi-part buffer tables
   PERFORM l2.setup_app_tables(__schema);
 
+  -- On-chain identity of this app: the custom_json id it listens on (= the in-body
+  -- `app` field). Defaults to the schema name; a deployment can override it at install
+  -- (psql: SET custom.app_id = '...'; installer: --app-id=NAME) so test traffic lives in
+  -- its own namespace and never collides with the release names. Install-time config,
+  -- not chain state, so this table is deliberately NOT registered with HAF.
+  CREATE TABLE IF NOT EXISTS app_config (
+    key   TEXT NOT NULL,
+    value TEXT NOT NULL,
+    CONSTRAINT pk_app_config PRIMARY KEY (key)
+  );
+  INSERT INTO app_config (key, value)
+  VALUES ('custom_json_id', COALESCE(NULLIF(current_setting('custom.app_id', true), ''), __schema))
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
   -- index to find our custom_jsons quickly
-  PERFORM hive.create_custom_json_type_index(ARRAY['lite_account']);
+  PERFORM hive.create_custom_json_type_index(ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]);
 END
+$$;
+
+-- The custom_json id this installation listens on (see app_config above).
+CREATE OR REPLACE FUNCTION custom_json_id()
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, public
+AS $$
+  SELECT value FROM app_config WHERE key = 'custom_json_id'
 $$;
 
 CREATE INDEX IF NOT EXISTS idx_lite_authority_key_pubkey ON lite_authority_key (public_key);
@@ -424,6 +448,19 @@ SELECT l2.register_resolver('lite', 'lite_account.lite_resolve');
 -- No SET search_path (must stay non-atomic for app_next_iteration's commits; it
 -- inherits the caller's path, which puts this app's schema first).
 -- ---------------------------------------------------------------------------
+-- Per-range work (recorded in the HAF application registry; CALLed by a generic driver
+-- and dispatched to by l2.app_main): every L2 custom_json carrying this installation's
+-- custom_json id. search_path pinned so the context views / l2_* tables resolve
+-- unqualified from a driver session as well.
+CREATE OR REPLACE PROCEDURE process_blocks(_block_range hive.blocks_range)
+LANGUAGE plpgsql
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+BEGIN
+  PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block);
+END
+$$;
+
 CREATE OR REPLACE PROCEDURE main(IN _context hive.context_name, IN _max_block INT = NULL)
 LANGUAGE plpgsql
 AS $$
@@ -433,4 +470,5 @@ END
 $$;
 
 -- Register with the HAF application registry (haf#341); per-range procedure = the
+-- process_blocks above (l2.register_app finds it and does not generate one).
 SELECT l2.register_app('lite_account'::hive.context_name, ARRAY['l2']::hive.context_name[]);

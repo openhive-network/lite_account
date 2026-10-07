@@ -14,6 +14,7 @@
 #   L2_FRAMEWORK_DIR   (required) path to an l2_framework checkout
 #   LITE_ACCOUNT_DIR   (default: repo root of this script)
 #   KEEP_CONTAINER     (optional) if set, don't remove the container on exit
+#   LITE_ACCOUNT_APP_ID (optional) custom_json id override: run the test in a separate on-chain namespace
 set -euo pipefail
 
 SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 ; pwd -P )"
@@ -29,6 +30,7 @@ trap cleanup EXIT
 
 echo "Starting testnet HAF container ($HAF_TESTNET_IMAGE) as $CONTAINER ..."
 docker run -d --name "$CONTAINER" \
+  -e LITE_ACCOUNT_APP_ID \
   -e L2_FRAMEWORK_DIR=/l2_framework \
   -e LITE_ACCOUNT_DIR=/lite_account \
   -v "${HAF_SRC_DIR}:/haf_src:rw" \

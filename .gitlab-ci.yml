@@ -123,3 +123,10 @@ test_e2e:
     - lite_account_e2e_report.xml
   tags:
   - public-runner-docker
+
+# Same test, installed with --app-id overrides: proves a deployment can run in its own
+# on-chain namespace (test custom_json ids) without any release-side filtering.
+test_e2e_test_namespace:
+  extends: test_e2e
+  variables:
+    LITE_ACCOUNT_APP_ID: "lite_account_test"
