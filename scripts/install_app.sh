@@ -25,6 +25,8 @@ print_help () {
     echo "  --is_forking=TRUE/FALSE   Whether the app context is forking (default: true)"
     echo "  --app-id=NAME             custom_json id (= in-body app) to listen on (default: lite_account);"
     echo "                            use e.g. lite_account_test to keep test traffic out of the release namespace"
+    echo "  --start-block=NUMBER|head first block to scan (default: 1 = genesis). Blocks before it are"
+    echo "                            never processed: only for a fresh deployment / new custom_json namespace"
     echo "  --help"
 }
 
@@ -34,6 +36,7 @@ POSTGRES_PORT=${POSTGRES_PORT:-5432}
 POSTGRES_URL=${POSTGRES_URL:-""}
 IS_FORKING=${IS_FORKING:-"true"}
 APP_ID=${APP_ID:-""}
+START_BLOCK=${START_BLOCK:-""}
 SCHEMA="lite_account"
 POSTGRES_APP_NAME=lite_account_install
 
@@ -44,6 +47,7 @@ while [ $# -gt 0 ]; do
     --postgres-url=*) POSTGRES_URL="${1#*=}" ;;
     --is_forking=*)   IS_FORKING="${1#*=}" ;;
     --app-id=*)       APP_ID="${1#*=}" ;;
+    --start-block=*)  START_BLOCK="${1#*=}" ;;
     --help)           print_help; exit 0 ;;
     *) echo "ERROR: '$1' is not a valid option"; print_help; exit 1 ;;
   esac
@@ -58,7 +62,7 @@ psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
-  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET SEARCH_PATH TO ${SCHEMA};" \
+  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET SEARCH_PATH TO ${SCHEMA};" \
   -f "$SRCPATH/db/lite_account.sql"
 
 echo "lite_account installed."

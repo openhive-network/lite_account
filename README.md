@@ -24,6 +24,10 @@ this app's recursive verifier over its own temporal authority tables.
 ```bash
 # 1. install the framework (see l2_framework/scripts/install_app.sh), then:
 scripts/install_app.sh --postgres-url=postgresql://haf_admin@haf:5432/haf_block_log
+# options: --app-id=NAME (custom_json id, e.g. lite_account_test for a test namespace);
+#          --start-block=NUMBER|head (first block to scan; only for a fresh deployment or a
+#          new namespace -- earlier blocks are never processed. L1 authorities come from the
+#          framework, which always syncs from genesis)
 ```
 
 The schema, HAF context, custom_json id, and in-body `app` field are all `lite_account`
