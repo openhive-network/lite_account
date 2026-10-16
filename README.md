@@ -37,6 +37,15 @@ Implemented: the `register_account` op, the temporal lite authority tables
 `account_auths` delegation), and the recursive `lite` resolver (cross-type delegation
 through the framework dispatcher).
 
+Name rule (consensus, enforced by `register_account`): a lite name must satisfy hived's
+account-name grammar (`check_account_name`: 3–16 chars, dot-separated segments of at
+least 3, letter first, letter/digit last, hyphens inside) and must not be the name of an
+L1 account that exists as of the registration block, so a lite account can later be
+carried over to L1 under the same name. The L1 check is fork-aware and independent of
+the block range in flight (the context `accounts_view` joined with the framework's
+block-stamped authority rows). Uniqueness is one-way: L1 does not know lite names, so an
+L1 account of the same name may still appear later. Violations yield a `rejected` receipt.
+
 Deferred to M2: `attest_post` + `content_hash` (instant-comment spec §A.4–A.6),
 same-tx lazy registration, `update_authority`, additional proof-typed members, and the
 hivemind attestation integration.

@@ -13,7 +13,9 @@ Scenarios:
   cross-type deleg : did:lite:delegacct posting delegates to an L1 account (did:hive:),
                      so the L1 account's posting key satisfies the lite authority via
                      recursion through the dispatcher (resolver seam working both ways).
-  rejected         : an invalid name yields a 'rejected' receipt (and no account).
+  rejected         : names outside hived's account-name grammar (so they could never be
+                     carried over to L1) and names of EXISTING L1 accounts yield a
+                     'rejected' receipt (and no account); a dotted L1-style name is fine.
 
 register_account requires no L2 signature (L1-broadcaster-authorized, spec §A.3), so
 the L2 txs carry an empty signatures list and are posted under the relay's L1 posting
@@ -241,8 +243,26 @@ def test_lite_account_authority(haf_node):
                                             account_auths=[{"member": "did:hive:l1deleg", "weight": 1}]),
                           expiration=exp))
 
-    # invalid name -> rejected receipt, no account
-    broadcast(register_tx("BadName!",
+    # a dotted name: valid under hived's grammar, so valid here too
+    broadcast(register_tx("dotted.acct",
+                          owner=authority([solo_owner.public_key]),
+                          posting=authority([solo_post.public_key]), expiration=exp))
+
+    # invalid names -> rejected receipt, no account. The grammar is hived's
+    # check_account_name (3..16 chars, segments >= 3, letter first, letter/digit last).
+    bad_names = ["BadName!", "4823-otter", "seventeen-chars-x", "ab.cde"]
+    for bad in bad_names:
+        broadcast(register_tx(bad,
+                              owner=authority([solo_owner.public_key]),
+                              posting=authority([solo_post.public_key]), expiration=exp))
+
+    # an EXISTING L1 account's name (l1deleg, created above) -> rejected: lite names may
+    # not collide with L1 accounts that exist as of the registration block
+    broadcast(register_tx("l1deleg",
+                          owner=authority([solo_owner.public_key]),
+                          posting=authority([solo_post.public_key]), expiration=exp))
+    # ... but a genesis account's too (initminer: authority rows at block 1)
+    broadcast(register_tx("initminer",
                           owner=authority([solo_owner.public_key]),
                           posting=authority([solo_post.public_key]), expiration=exp))
 
@@ -251,15 +271,21 @@ def test_lite_account_authority(haf_node):
     haf_node.wait_for_block_with_number(head)
     drive_to_head(haf_node, head)
 
-    # --- receipts: 3 applied + 1 rejected ---
-    statuses = [r[0] for r in receipt_status(session, None)]
-    assert statuses.count("applied") == 3, statuses
-    assert statuses.count("rejected") == 1, statuses
+    # --- receipts: 4 applied + 6 rejected, with the reason recorded ---
+    receipts = receipt_status(session, None)
+    statuses = [r[0] for r in receipts]
+    assert statuses.count("applied") == 4, statuses
+    assert statuses.count("rejected") == 6, statuses
+    errors = [r[1] for r in receipts if r[0] == "rejected"]
+    assert sum("invalid name" in e for e in errors) == len(bad_names), errors
+    assert sum("is an existing Hive account" in e for e in errors) == 2, errors
 
     assert lite_account_exists(session, "soloacct")
     assert lite_account_exists(session, "msacct")
     assert lite_account_exists(session, "delegacct")
-    assert not lite_account_exists(session, "BadName!")
+    assert lite_account_exists(session, "dotted.acct")
+    for bad in bad_names + ["l1deleg", "initminer"]:
+        assert not lite_account_exists(session, bad), bad
 
     # --- single-key: right key passes, wrong key fails; roles are separate ---
     assert resolve(session, "did:lite:soloacct", "posting", [solo_post.public_key], head) is True

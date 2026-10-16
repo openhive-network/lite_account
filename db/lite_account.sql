@@ -299,6 +299,38 @@ BEGIN
 END
 $$;
 
+-- hived's account-name grammar (libraries/protocol/authority.cpp check_account_name):
+-- HIVE_MIN/MAX_ACCOUNT_NAME_LENGTH 3..16; '.'-separated segments of at least 3 chars,
+-- each [a-z] first, [a-z0-9] last, [a-z0-9-] in between.
+CREATE OR REPLACE FUNCTION is_valid_name(_name TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT length(_name) BETWEEN 3 AND 16
+     AND _name ~ '^[a-z][a-z0-9-]+[a-z0-9](\.[a-z][a-z0-9-]+[a-z0-9])*$'
+$$;
+
+-- Does an L1 account named _name exist as of block _block_num? Fork-aware AND independent
+-- of the block range being processed: the context's accounts_view scopes names to this
+-- app's fork (but to the END of the range in flight, so it alone would make the answer
+-- depend on range size); the framework's block-stamped authority rows pin existence to
+-- the account's creation block (genesis/account_create*/claimed/pow all open an authority
+-- in that block). A consensus rule must give the same answer in massive and live sync.
+CREATE OR REPLACE FUNCTION l1_account_exists(_name TEXT, _block_num INT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM accounts_view a                                      -- context view (fork-aware)
+    JOIN l2.authority_threshold t ON t.account_id = a.id
+    WHERE a.name = _name AND t.valid_from <= _block_num
+  )
+$$;
+
 -- Apply one already-authorized operation.
 CREATE OR REPLACE FUNCTION l2_apply(_op JSONB, _block_num INT)
 RETURNS VOID
@@ -313,9 +345,17 @@ DECLARE
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     __name := _op->'args'->>'name';
-    -- name grammar: lowercase letters, digits, single internal hyphens; 3..63 chars
-    IF __name IS NULL OR __name !~ '^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$' THEN
+    -- name grammar = hived's check_account_name (so a lite name can later be carried over
+    -- to L1 at graduation): 3..16 chars, dot-separated segments of >= 3 chars, each
+    -- starting with a letter and ending with a letter or digit, hyphens allowed inside.
+    IF __name IS NULL OR NOT is_valid_name(__name) THEN
       RAISE EXCEPTION 'lite_account: invalid name %', __name;
+    END IF;
+    -- no collision with an L1 account that exists as of this block (one-way only: L1
+    -- does not know lite names, so a later L1 account of the same name is possible and
+    -- graduation may then need a different name)
+    IF l1_account_exists(__name, _block_num) THEN
+      RAISE EXCEPTION 'lite_account: name % is an existing Hive account', __name;
     END IF;
     -- uniqueness in the global lite namespace
     INSERT INTO lite_accounts(name, created_block) VALUES (__name, _block_num);  -- PK conflict => name_taken
