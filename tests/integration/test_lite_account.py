@@ -16,6 +16,8 @@ Scenarios:
   rejected         : names outside hived's account-name grammar (so they could never be
                      carried over to L1) and names of EXISTING L1 accounts yield a
                      'rejected' receipt (and no account); a dotted L1-style name is fine.
+  name taken       : a second register_account for an existing lite name is rejected
+                     and leaves the original account's keys in place.
 
 register_account requires no L2 signature (L1-broadcaster-authorized, spec §A.3), so
 the L2 txs carry an empty signatures list and are posted under the relay's L1 posting
@@ -215,6 +217,8 @@ def test_lite_account_authority(haf_node):
     ms1, ms2 = tt.Account("mskey", secret="k1"), tt.Account("mskey", secret="k2")
     deleg_owner = tt.Account("deleg", secret="owner")
     stranger = tt.Account("stranger")
+    squat_owner = tt.Account("squat", secret="owner")    # re-registers soloacct's name
+    squat_post = tt.Account("squat", secret="posting")
     for acct in (solo_owner, solo_post, solo_post2):
         wallet.api.import_key(acct.private_key)
 
@@ -248,6 +252,12 @@ def test_lite_account_authority(haf_node):
                           owner=authority([solo_owner.public_key]),
                           posting=authority([solo_post.public_key]), expiration=exp))
 
+    # an EXISTING lite name (soloacct, registered above) from a different key pair ->
+    # rejected by the lite_accounts primary key; the original keys must stay in place
+    broadcast(register_tx("soloacct",
+                          owner=authority([squat_owner.public_key]),
+                          posting=authority([squat_post.public_key]), expiration=exp))
+
     # invalid names -> rejected receipt, no account. The grammar is hived's
     # check_account_name (3..16 chars, segments >= 3, letter first, letter/digit last).
     bad_names = ["BadName!", "4823-otter", "seventeen-chars-x", "ab.cde"]
@@ -271,14 +281,16 @@ def test_lite_account_authority(haf_node):
     haf_node.wait_for_block_with_number(head)
     drive_to_head(haf_node, head)
 
-    # --- receipts: 4 applied + 6 rejected, with the reason recorded ---
+    # --- receipts: 4 applied + 7 rejected, with the reason recorded ---
     receipts = receipt_status(session, None)
     statuses = [r[0] for r in receipts]
     assert statuses.count("applied") == 4, statuses
-    assert statuses.count("rejected") == 6, statuses
+    assert statuses.count("rejected") == 7, statuses
     errors = [r[1] for r in receipts if r[0] == "rejected"]
     assert sum("invalid name" in e for e in errors) == len(bad_names), errors
     assert sum("is an existing Hive account" in e for e in errors) == 2, errors
+    assert sum('duplicate key value violates unique constraint "pk_lite_accounts"' in e
+               for e in errors) == 1, errors
 
     assert lite_account_exists(session, "soloacct")
     assert lite_account_exists(session, "msacct")
@@ -294,6 +306,9 @@ def test_lite_account_authority(haf_node):
     # the posting key does not satisfy owner, nor the owner key posting (distinct roles)
     assert resolve(session, "did:lite:soloacct", "owner", [solo_post.public_key], head) is False
     assert resolve(session, "did:lite:soloacct", "posting", [solo_owner.public_key], head) is False
+    # the rejected re-registration did not re-key it
+    assert resolve(session, "did:lite:soloacct", "posting", [squat_post.public_key], head) is False
+    assert resolve(session, "did:lite:soloacct", "owner", [squat_owner.public_key], head) is False
 
     # --- multisig: one of two fails, both pass ---
     assert resolve(session, "did:lite:msacct", "posting", [ms1.public_key], head) is False
