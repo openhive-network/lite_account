@@ -186,7 +186,7 @@ def lite_account_exists(session, name: str) -> bool:
 # --------------------------------------------------------------------------- #
 # test
 # --------------------------------------------------------------------------- #
-def test_lite_account_authority(haf_node):
+def test_lite_account_authority(haf_node) -> None:
     init_node = tt.InitNode()
     apply_block_log_type_to_monolithic_workaround(init_node)
     init_node.run()
@@ -222,7 +222,7 @@ def test_lite_account_authority(haf_node):
     for acct in (solo_owner, solo_post, solo_post2):
         wallet.api.import_key(acct.private_key)
 
-    def broadcast(tx: dict):
+    def broadcast(tx: dict) -> None:
         op = CustomJsonOperation(required_auths=[], required_posting_auths=[relay],
                                  id_=APP, json_=json.dumps(tx))
         wallet.send([op], broadcast=True, blocking=True)
