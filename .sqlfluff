@@ -1,0 +1,4 @@
+[sqlfluff]
+dialect = postgres
+# db/lite_account.sql is over sqlfluff's default 20000-byte skip limit; lint it anyway.
+large_file_skip_byte_limit = 0
