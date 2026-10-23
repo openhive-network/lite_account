@@ -25,6 +25,11 @@ Scenarios:
                      owner, meta shape/size refused, renewal by restatement, a posting
                      key removing only itself (anything else posting-signed is
                      auth_failed), and authority_view's history.
+  upgrade          : (test_upgrade_from_91ef0ffc) accounts registered under the schema of
+                     master 91ef0ffc (tests/fixtures/schema-91ef0ffc.sql, no key-member
+                     expires/meta) survive re-running the current installer on the
+                     live context: same verdicts, authority_view shows them unexpiring, the
+                     app keeps processing blocks; a second run is a no-op.
 
 register_account requires no L2 signature (L1-broadcaster-authorized, spec §A.3), so
 the L2 txs carry an empty signatures list and are posted under the relay's L1 posting
@@ -57,6 +62,9 @@ SCHEMA = "lite_account"   # schema / HAF context (fixed)
 # custom_json id (= in-body `app`); overridable so the test can run in a separate
 # on-chain namespace (e.g. lite_account_test), exactly as a test deployment would.
 APP = os.getenv("LITE_ACCOUNT_APP_ID", SCHEMA)
+# db/lite_account.sql as deployed nodes installed it before lite_authority_key gained
+# expires/meta (master 91ef0ffc), for the upgrade test.
+OLD_SCHEMA_SQL = REPO_ROOT / "tests" / "fixtures" / "schema-91ef0ffc.sql"
 
 
 def l2_signed_fields(app: str, operations: list, expiration: str, nonce: str | None = None,
@@ -71,11 +79,28 @@ def l2_signed_fields(app: str, operations: list, expiration: str, nonce: str | N
 # --------------------------------------------------------------------------- #
 # install / drive
 # --------------------------------------------------------------------------- #
+def install_framework(url: str) -> None:
+    subprocess.run([str(L2_FRAMEWORK_DIR / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
+
+
+def install_app(url: str) -> None:
+    """Run this checkout's installer (a fresh install, or the upgrade of an installed one)."""
+    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={APP}"], check=True)
+
+
+def install_old_app(url: str) -> None:
+    """Install lite_account as master 91ef0ffc did: its SQL, run the way its (unchanged
+    since) scripts/install_app.sh runs it."""
+    settings = (f"SET custom.is_forking = 'true'; SET custom.app_id = '{APP}'; "
+                f"SET custom.start_block = ''; SET SEARCH_PATH TO {SCHEMA};")
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-c", f"CREATE SCHEMA IF NOT EXISTS {SCHEMA};"], check=True)
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-c", settings, "-f", str(OLD_SCHEMA_SQL)], check=True)
+
+
 def install_apps(haf_node) -> None:
     """Install the l2_framework (schema `l2`) then the lite_account consumer."""
-    url = haf_node.database_url
-    subprocess.run([str(L2_FRAMEWORK_DIR / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
-    subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={APP}"], check=True)
+    install_framework(haf_node.database_url)
+    install_app(haf_node.database_url)
 
 
 def _run_loop(url: str, schema: str, head: int) -> None:
@@ -223,6 +248,13 @@ def authority_view(session, name: str) -> list:
     return session.execute(
         text("SELECT * FROM lite_account.authority_view(:n)"), {"n": name}
     ).mappings().fetchall()
+
+
+def columns(session, table: str) -> list[str]:
+    """The app columns of a lite_account table, in order (HAF's hive_rowid excluded)."""
+    return list(session.execute(text(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = :s AND table_name = :t"
+        " AND column_name <> 'hive_rowid' ORDER BY ordinal_position"), {"s": SCHEMA, "t": table}).scalars())
 
 
 def lite_account_exists(session, name: str) -> bool:
@@ -562,3 +594,108 @@ def test_lite_account_authority(haf_node) -> None:
     a_rotated = [r for r in posting if r["public_key"] == dev_a.public_key and r["valid_to"] == renewed_at]
     assert len(a_rotated) == 1 and a_rotated[0]["active"] is False
     assert a_rotated[0]["effective_until"] == block_time(session, renewed_at)
+
+
+def test_upgrade_from_91ef0ffc(haf_node) -> None:
+    """Re-running the installer over the pre-expires/meta schema upgrades it in place."""
+    init_node = tt.InitNode()
+    apply_block_log_type_to_monolithic_workaround(init_node)
+    init_node.run()
+    connect_nodes(init_node, haf_node)
+    haf_node.run(wait_for_live=True)
+    session = haf_node.session
+    url = haf_node.database_url
+    install_framework(url)
+    install_old_app(url)
+    assert columns(session, "lite_authority_key") == \
+        ["name", "role", "member_type", "public_key", "weight", "valid_from", "valid_to"]
+    session.commit()
+
+    wallet = tt.Wallet(attach_to=init_node)
+    old_owner = tt.Account("old", secret="owner")
+    old_post = tt.Account("old", secret="posting")
+    ms1, ms2 = tt.Account("oldms", secret="k1"), tt.Account("oldms", secret="k2")
+    stranger = tt.Account("stranger")
+    # registered and processed by the old revision (the framework still drives its
+    # two-argument l2_apply)
+    registrations = [
+        register_tx("oldsolo", authority([old_owner.public_key]), authority([old_post.public_key]),
+                    future_iso(init_node)),
+        register_tx("oldms", authority([ms1.public_key]),
+                    authority([ms1.public_key, ms2.public_key], threshold=2), future_iso(init_node)),
+        register_tx("olddeleg", authority([old_owner.public_key]),
+                    authority([], account_auths=[{"member": "did:lite:oldsolo", "weight": 1}]),
+                    future_iso(init_node)),
+    ]
+    def broadcast(tx: dict) -> None:
+        op = CustomJsonOperation(required_auths=[], required_posting_auths=["initminer"],
+                                 id_=APP, json_=json.dumps(tx))
+        wallet.send([op], broadcast=True, blocking=True)
+
+    for tx in registrations:
+        broadcast(tx)
+    init_node.wait_number_of_blocks(3)
+    head = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head)
+    drive_to_head(haf_node, head)
+    assert [r[0] for r in receipt_status(session, None)] == ["applied"] * 3
+    created = dict(session.execute(text("SELECT name, created_block FROM lite_account.lite_accounts")).fetchall())
+    session.commit()
+
+    cases = [
+        ("did:lite:oldsolo", "posting", [old_post.public_key], True),
+        ("did:lite:oldsolo", "posting", [stranger.public_key], False),
+        ("did:lite:oldsolo", "owner", [old_owner.public_key], True),
+        ("did:lite:oldsolo", "owner", [old_post.public_key], False),
+        ("did:lite:oldms", "posting", [ms1.public_key], False),
+        ("did:lite:oldms", "posting", [ms1.public_key, ms2.public_key], True),
+        ("did:lite:olddeleg", "posting", [old_post.public_key], True),
+        ("did:lite:olddeleg", "posting", [old_owner.public_key], False),
+    ]
+
+    def verdicts() -> list:
+        return [(did, role, keys, resolve(session, did, role, keys, head)) for did, role, keys, _ in cases]
+
+    assert verdicts() == cases
+    # the installer's ALTER TABLE needs this session's locks on the app tables released
+    session.commit()
+
+    install_app(url)
+    assert columns(session, "lite_authority_key")[-2:] == ["expires", "meta"]
+    # the upgraded schema is a fresh install's: the old two-argument l2_apply is gone
+    assert session.execute(text(
+        "SELECT to_regprocedure('lite_account.l2_apply(jsonb, integer)') IS NULL")).scalar() is True
+    session.commit()
+
+    # The upgrade detached the context (rewinding it to its last irreversible block);
+    # the next loop run re-attaches it and reprocesses the rest with the current code,
+    # here together with a new registration.
+    broadcast(register_tx("newacct", authority([old_owner.public_key]), authority([old_post.public_key]),
+                          future_iso(init_node)))
+    init_node.wait_number_of_blocks(3)
+    head2 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head2)
+    drive_to_head(haf_node, head2)
+    assert [r[1] for r in receipts_after(session, head)] == ["applied"]
+    assert resolve(session, "did:lite:newacct", "posting", [old_post.public_key], head2) is True
+
+    view = {name: authority_view(session, name) for name in ("oldsolo", "oldms", "olddeleg")}
+    assert sorted((r["role"], r["public_key"]) for r in view["oldsolo"]) == \
+        sorted([("owner", old_owner.public_key), ("posting", old_post.public_key)])
+    assert sorted((r["role"], r["public_key"]) for r in view["oldms"]) == \
+        sorted([("owner", ms1.public_key), ("posting", ms1.public_key), ("posting", ms2.public_key)])
+    assert [(r["role"], r["member_type"], r["ref_did"]) for r in view["olddeleg"] if r["role"] == "posting"] == \
+        [("posting", "account", "did:lite:oldsolo")]
+    for name, rows in view.items():
+        for row in rows:
+            assert row["expires"] is None and row["meta"] is None, row
+            assert row["active"] is True and row["effective_until"] is None, row
+            assert row["valid_from"] == created[name] and row["valid_to"] is None, row
+    assert [r["weight_threshold"] for r in view["oldms"] if r["role"] == "posting"] == [2, 2]
+    assert verdicts() == cases
+    session.commit()
+
+    # a second run over the now-current schema, on the attached live context, changes nothing
+    install_app(url)
+    assert {name: authority_view(session, name) for name in view} == view
+    assert verdicts() == cases
