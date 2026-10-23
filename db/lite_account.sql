@@ -103,14 +103,19 @@ BEGIN
 
   -- direct key members. member_type is the polymorphic proof type (spec §6.6); M1
   -- supports 'secp256k1' (stored as the 33-byte compressed pubkey, like the L1 store).
+  -- expires / meta are part of the signed authority object (so of the version): expires
+  -- is evaluated lazily against block time by lite_resolve (never on owner); meta is an
+  -- uninterpreted client object (kind / signer origin / label) a UI reads back.
   CREATE TABLE IF NOT EXISTS lite_authority_key (
-    name         TEXT   NOT NULL,
-    role         TEXT   NOT NULL,
-    member_type  TEXT   NOT NULL,   -- 'secp256k1' (others later)
-    public_key   BYTEA  NOT NULL,   -- 33-byte compressed secp256k1 pubkey
-    weight       INT    NOT NULL,
-    valid_from   INT    NOT NULL,
+    name         TEXT      NOT NULL,
+    role         TEXT      NOT NULL,
+    member_type  TEXT      NOT NULL,   -- 'secp256k1' (others later)
+    public_key   BYTEA     NOT NULL,   -- 33-byte compressed secp256k1 pubkey
+    weight       INT       NOT NULL,
+    valid_from   INT       NOT NULL,
     valid_to     INT,
+    expires      TIMESTAMP,            -- UTC; the member counts only while block time < expires
+    meta         JSONB,                -- optional client metadata object, stored verbatim
     CONSTRAINT pk_lite_authority_key PRIMARY KEY (name, role, member_type, public_key, valid_from)
   );
   PERFORM hive.app_register_table(__schema, 'lite_authority_key', __schema);
@@ -197,12 +202,141 @@ AS $$
 $$;
 
 -- ---------------------------------------------------------------------------
--- Authority parsing: write one §6.3 authority object as the (name, role) version
--- effective from _block, block-versioning the temporal tables. Any prior open version
--- of (name, role) is closed at _block (valid_to = _block); the new members open at
--- _block. Used for both register_account (fresh account: nothing to close) and
--- update_authority (rotate an existing role, or introduce a new app-defined role).
--- An as-of query for block < _block sees the old authority; for block >= _block, new.
+-- RFC 8785 (JCS) size of a JSON value, for the cap on a key member's `meta`. Only the
+-- length is needed, so member order (JCS sorts object keys) is irrelevant; PostgreSQL's
+-- JSON string escaping is JCS's (", \, \b \f \n \r \t, other controls as \u00xx, nothing
+-- else); numbers are serialized as an ECMAScript Number (shortest round-trip digits, the
+-- float8 output under extra_float_digits = 1, pinned so the answer is session-independent).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION jcs_number(_v DOUBLE PRECISION)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+SET extra_float_digits TO 1
+AS $$
+DECLARE
+  __m      TEXT[] := regexp_match(_v::TEXT, '^(-?)(\d+)(?:\.(\d+))?(?:e([+-]\d+))?$');
+  __digits TEXT   := __m[2] || COALESCE(__m[3], '');
+  __n      INT    := length(__m[2]) + COALESCE(__m[4]::INT, 0);   -- value = 0.<digits> * 10^__n
+  __k      INT;
+BEGIN
+  __n := __n - (length(__digits) - length(ltrim(__digits, '0')));
+  __digits := rtrim(ltrim(__digits, '0'), '0');
+  IF __digits = '' THEN
+    RETURN '0';
+  END IF;
+  __k := length(__digits);
+  RETURN __m[1] || CASE
+    WHEN __k <= __n AND __n <= 21 THEN __digits || repeat('0', __n - __k)
+    WHEN 0 < __n AND __n <= 21 THEN substr(__digits, 1, __n) || '.' || substr(__digits, __n + 1)
+    WHEN -6 < __n AND __n <= 0 THEN '0.' || repeat('0', -__n) || __digits
+    ELSE substr(__digits, 1, 1) || CASE WHEN __k > 1 THEN '.' || substr(__digits, 2) ELSE '' END
+         || 'e' || CASE WHEN __n - 1 >= 0 THEN '+' ELSE '-' END || abs(__n - 1)::TEXT
+  END;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION jcs_length(_v JSONB)
+RETURNS INT
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path TO lite_account, public
+AS $$
+BEGIN
+  RETURN CASE jsonb_typeof(_v)
+    WHEN 'object' THEN 1 + COALESCE((
+      SELECT sum(octet_length(to_json(e.key)::TEXT) + 1 + jcs_length(e.value) + 1)
+      FROM jsonb_each(_v) AS e), 1)::INT
+    WHEN 'array' THEN 1 + COALESCE((
+      SELECT sum(jcs_length(e) + 1) FROM jsonb_array_elements(_v) AS e), 1)::INT
+    WHEN 'string' THEN octet_length(to_json(_v #>> '{}')::TEXT)
+    WHEN 'number' THEN octet_length(jcs_number((_v #>> '{}')::DOUBLE PRECISION))
+    WHEN 'boolean' THEN octet_length(_v::TEXT)
+    ELSE 4   -- null
+  END;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Authority parsing: the members of one §6.3 authority object, validated. Shared by
+-- store_authority (which writes them) and the posting self-removal rule (which compares
+-- them with the current version), so both read the object identically.
+--
+-- key_auths[]: { member: {type, value}, weight, expires?, meta? }
+--   expires: 'YYYY-MM-DDTHH:MM:SS' (UTC, no zone -- the L2 `expiration` format)
+--   meta:    an object of at most 2048 bytes in JCS form, stored verbatim
+-- account_auths[]: { member: <DID or bare L1 name>, weight } (no expires / meta)
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION authority_key_members(_role TEXT, _auth JSONB)
+RETURNS TABLE(member_type TEXT, public_key BYTEA, weight INT, expires TIMESTAMP, meta JSONB)
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+DECLARE
+  __ka JSONB;
+BEGIN
+  FOR __ka IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'key_auths', '[]'::jsonb)) LOOP
+    member_type := __ka->'member'->>'type';
+    IF member_type IS DISTINCT FROM 'secp256k1' THEN
+      RAISE EXCEPTION 'lite_account: unsupported key member type % (M1 supports secp256k1)', member_type;
+    END IF;
+    public_key := hive.l2_pubkey_to_bytea(__ka->'member'->>'value');
+    weight := (__ka->>'weight')::INT;
+
+    expires := NULL;
+    IF __ka ? 'expires' THEN
+      IF _role = 'owner' THEN
+        RAISE EXCEPTION 'lite_account: an owner key member may not carry expires';
+      END IF;
+      IF jsonb_typeof(__ka->'expires') IS DISTINCT FROM 'string'
+         OR __ka->>'expires' !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$' THEN
+        RAISE EXCEPTION 'lite_account: key member expires must be YYYY-MM-DDTHH:MM:SS (UTC)';
+      END IF;
+      expires := (__ka->>'expires')::TIMESTAMP;
+    END IF;
+
+    meta := __ka->'meta';
+    IF meta IS NOT NULL THEN
+      IF jsonb_typeof(meta) <> 'object' THEN
+        RAISE EXCEPTION 'lite_account: key member meta must be an object';
+      END IF;
+      IF jcs_length(meta) > 2048 THEN
+        RAISE EXCEPTION 'lite_account: key member meta exceeds 2048 bytes (JCS)';
+      END IF;
+    END IF;
+    RETURN NEXT;
+  END LOOP;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION authority_account_members(_auth JSONB)
+RETURNS TABLE(ref_did TEXT, weight INT)
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  __aa JSONB;
+BEGIN
+  FOR __aa IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'account_auths', '[]'::jsonb)) LOOP
+    IF __aa ? 'expires' OR __aa ? 'meta' THEN
+      RAISE EXCEPTION 'lite_account: expires / meta apply to key members only';
+    END IF;
+    ref_did := __aa->>'member';
+    weight := (__aa->>'weight')::INT;
+    RETURN NEXT;
+  END LOOP;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Write one §6.3 authority object as the (name, role) version effective from _block,
+-- block-versioning the temporal tables. Every open row of (name, role) -- an expired
+-- but never rotated member included -- is closed at _block (valid_to = _block); the new
+-- members open at _block. Used for both register_account (fresh account: nothing to
+-- close) and update_authority (rotate an existing role, or introduce a new app-defined
+-- role). An as-of query for block < _block sees the old authority; for block >= _block,
+-- new. A second write in the same block replaces that block's version outright.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION store_authority(
     _name  TEXT,
@@ -217,10 +351,7 @@ SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
 DECLARE
   __threshold INT;
-  __ka        JSONB;
-  __aa        JSONB;
-  __type      TEXT;
-  __n_members INT := 0;
+  __n_members INT;
 BEGIN
   IF _auth IS NULL OR jsonb_typeof(_auth) <> 'object' THEN
     RAISE EXCEPTION 'lite_account: % authority is not an object', _role;
@@ -238,38 +369,67 @@ BEGIN
   UPDATE lite_authority_account SET valid_to = _block
     WHERE name = _name AND role = _role AND valid_to IS NULL AND valid_from < _block;
 
-  -- the new version opens at _block (DO UPDATE handles a same-block re-write)
+  -- drop a version an earlier op of this block wrote, so a member it had and this one
+  -- omits does not stay open
+  DELETE FROM lite_authority_threshold WHERE name = _name AND role = _role AND valid_from = _block;
+  DELETE FROM lite_authority_key WHERE name = _name AND role = _role AND valid_from = _block;
+  DELETE FROM lite_authority_account WHERE name = _name AND role = _role AND valid_from = _block;
+
   INSERT INTO lite_authority_threshold(name, role, weight_threshold, valid_from)
-    VALUES (_name, _role, __threshold, _block)
-  ON CONFLICT (name, role, valid_from) DO UPDATE
-    SET weight_threshold = EXCLUDED.weight_threshold, valid_to = NULL;
+    VALUES (_name, _role, __threshold, _block);
 
-  FOR __ka IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'key_auths', '[]'::jsonb)) LOOP
-    __type := __ka->'member'->>'type';
-    IF __type <> 'secp256k1' THEN
-      RAISE EXCEPTION 'lite_account: unsupported key member type % (M1 supports secp256k1)', __type;
-    END IF;
-    INSERT INTO lite_authority_key(name, role, member_type, public_key, weight, valid_from)
-      VALUES (_name, _role, __type,
-              hive.l2_pubkey_to_bytea(__ka->'member'->>'value'),
-              (__ka->>'weight')::INT, _block)
-    ON CONFLICT (name, role, member_type, public_key, valid_from) DO UPDATE
-      SET weight = EXCLUDED.weight, valid_to = NULL;
-    __n_members := __n_members + 1;
-  END LOOP;
+  -- a member listed twice violates the primary key -> the op is rejected
+  INSERT INTO lite_authority_key(name, role, member_type, public_key, weight, valid_from, expires, meta)
+    SELECT _name, _role, k.member_type, k.public_key, k.weight, _block, k.expires, k.meta
+    FROM authority_key_members(_role, _auth) AS k;
+  GET DIAGNOSTICS __n_members = ROW_COUNT;
 
-  FOR __aa IN SELECT * FROM jsonb_array_elements(COALESCE(_auth->'account_auths', '[]'::jsonb)) LOOP
-    INSERT INTO lite_authority_account(name, role, ref_did, weight, valid_from)
-      VALUES (_name, _role, __aa->>'member', (__aa->>'weight')::INT, _block)
-    ON CONFLICT (name, role, ref_did, valid_from) DO UPDATE
-      SET weight = EXCLUDED.weight, valid_to = NULL;
-    __n_members := __n_members + 1;
-  END LOOP;
+  INSERT INTO lite_authority_account(name, role, ref_did, weight, valid_from)
+    SELECT _name, _role, a.ref_did, a.weight, _block
+    FROM authority_account_members(_auth) AS a;
 
-  IF __n_members = 0 THEN
+  IF __n_members = 0 AND NOT FOUND THEN
     RAISE EXCEPTION 'lite_account: % authority has no members', _role;
   END IF;
 END
+$$;
+
+-- Is _auth, signed by _signer_keys, a posting self-removal (D4)? True iff it restates
+-- the current (name, role) authority with the same weight_threshold and account members,
+-- keeps every key member whose key did not sign identical (weight, expires, meta), and
+-- drops exactly the key members whose keys signed -- at least one. Anything else (an
+-- addition, a replacement, a changed expires or threshold, removing a key that did not
+-- sign) is not a self-removal. Expired but unrotated members are part of the current
+-- authority and must be restated like any other.
+CREATE OR REPLACE FUNCTION is_self_removal(_name TEXT, _role TEXT, _auth JSONB, _signer_keys BYTEA[])
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  WITH cur_keys AS (
+    SELECT member_type, public_key, weight, expires, meta FROM lite_authority_key
+    WHERE name = _name AND role = _role AND valid_to IS NULL
+  ), new_keys AS (
+    SELECT * FROM authority_key_members(_role, _auth)
+  ), cur_accounts AS (
+    SELECT ref_did, weight FROM lite_authority_account
+    WHERE name = _name AND role = _role AND valid_to IS NULL
+  ), new_accounts AS (
+    SELECT * FROM authority_account_members(_auth)
+  )
+  SELECT
+    (_auth->>'weight_threshold')::INT IS NOT DISTINCT FROM (
+      SELECT weight_threshold FROM lite_authority_threshold
+      WHERE name = _name AND role = _role AND valid_to IS NULL)
+    AND NOT EXISTS (SELECT * FROM new_keys EXCEPT ALL SELECT * FROM cur_keys)
+    AND NOT EXISTS (
+      SELECT 1 FROM cur_keys c
+      WHERE (c.public_key = ANY(_signer_keys))
+          = EXISTS (SELECT 1 FROM new_keys n WHERE n.member_type = c.member_type AND n.public_key = c.public_key))
+    AND EXISTS (SELECT 1 FROM cur_keys WHERE public_key = ANY(_signer_keys))
+    AND NOT EXISTS (SELECT * FROM new_accounts EXCEPT ALL SELECT * FROM cur_accounts)
+    AND NOT EXISTS (SELECT * FROM cur_accounts EXCEPT ALL SELECT * FROM new_accounts)
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -290,6 +450,10 @@ $$;
 --                          account (an OR group). owner/posting are owner-edited; an
 --                          app-defined role uses whatever editors it declared. Evaluated
 --                          AS OF the op's block against the authority BEFORE the change.
+--                          For role 'posting', posting itself is a further alternative:
+--                          a posting key may remove itself (D4). That edit is narrowed in
+--                          l2_apply, which knows the signer keys; this callback only says
+--                          the transaction may proceed that far.
 CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
 RETURNS TABLE(account TEXT, role TEXT, alt_group INT)
 LANGUAGE plpgsql
@@ -309,6 +473,9 @@ BEGIN
     __editors := editor_roles_for(_op->'args'->>'role');
     IF __editors IS NULL THEN
       RAISE EXCEPTION 'lite_account: update_authority for unknown key type %', _op->'args'->>'role';
+    END IF;
+    IF _op->'args'->>'role' = 'posting' THEN
+      __editors := __editors || 'posting'::TEXT;
     END IF;
     -- any one of the editor roles (on this account) suffices -> a single OR-group (0)
     RETURN QUERY
@@ -353,8 +520,23 @@ AS $$
   )
 $$;
 
--- Apply one already-authorized operation.
-CREATE OR REPLACE FUNCTION l2_apply(_op JSONB, _block_num INT)
+-- An l2_apply refusal whose error starts with this is an authorization refusal: the
+-- framework records every l2_apply raise as 'rejected', and process_blocks rewrites
+-- these receipts to 'auth_failed'. Nothing else raises a message with this prefix (other
+-- messages that quote op input start with their own fixed text).
+CREATE OR REPLACE FUNCTION auth_failed_prefix()
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT 'lite_account: auth_failed: '
+$$;
+
+-- Apply one already-authorized operation. _signer_keys are the transaction's recovered
+-- signer keys (l2_framework three-argument form); only update_authority(posting) uses
+-- them, to tell an owner-signed edit from a posting self-removal.
+DROP FUNCTION IF EXISTS l2_apply(JSONB, INT);
+CREATE OR REPLACE FUNCTION l2_apply(_op JSONB, _block_num INT, _signer_keys BYTEA[])
 RETURNS VOID
 LANGUAGE plpgsql
 VOLATILE
@@ -418,11 +600,31 @@ BEGIN
     IF editor_roles_for(__role) IS NULL THEN
       RAISE EXCEPTION 'lite_account: update_authority for unknown key type %', __role;
     END IF;
+    -- l2_op_authority let posting through for role posting; unless the signers also
+    -- satisfy an editor role, the edit must be the signers removing themselves
+    IF __role = 'posting'
+       AND NOT EXISTS (SELECT 1 FROM unnest(editor_roles_for(__role)) AS er
+                       WHERE l2.resolve_authority('did:lite:' || __name, er, _signer_keys, _block_num))
+       AND NOT is_self_removal(__name, __role, _op->'args'->'authority', _signer_keys) THEN
+      RAISE EXCEPTION '%a posting-signed update_authority may only remove its own signing keys',
+        auth_failed_prefix();
+    END IF;
     -- re-version (name, role) at this block from the supplied authority (this also
     -- creates the per-account authority the first time the role is set on the account)
     PERFORM store_authority(__name, __role, _op->'args'->'authority', _block_num);
   END IF;
 END
+$$;
+
+-- The time of block _block_num, from this app context's blocks_view (fork-aware; NULL
+-- for a block the context has not reached).
+CREATE OR REPLACE FUNCTION block_time(_block_num INT)
+RETURNS TIMESTAMP
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  SELECT created_at FROM blocks_view WHERE num = _block_num
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -453,9 +655,10 @@ STABLE
 SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
 DECLARE
-  __threshold INT;
-  __sum       INT := 0;
-  __member    RECORD;
+  __threshold  INT;
+  __sum        INT := 0;
+  __member     RECORD;
+  __block_time TIMESTAMP;
 BEGIN
   -- the (name, role) authority effective at _as_of_block
   SELECT weight_threshold INTO __threshold
@@ -466,11 +669,15 @@ BEGIN
     RETURN FALSE;   -- no such lite account / role at that block
   END IF;
 
-  -- keys first (cheap, no recursion)
+  -- keys first (cheap, no recursion). A member with expires counts only while the
+  -- block's time is before it (lazy expiry: nothing closes the row when it lapses); with
+  -- the block not visible in this context, such a member does not count.
+  __block_time := block_time(_as_of_block);
   SELECT COALESCE(SUM(weight), 0) INTO __sum
   FROM lite_authority_key
   WHERE name = _name AND role = _role
     AND valid_from <= _as_of_block AND (valid_to IS NULL OR _as_of_block < valid_to)
+    AND (expires IS NULL OR __block_time < expires)
     AND public_key = ANY(_signer_keys);
   IF __sum >= __threshold THEN
     RETURN TRUE;
@@ -502,6 +709,55 @@ $$;
 SELECT l2.register_resolver('lite', 'lite_account.lite_resolve');
 
 -- ---------------------------------------------------------------------------
+-- Read: every current and historical member of a lite account's authorities, with what a
+-- "Devices" UI shows. One row per member version: key members carry member_type +
+-- public_key (STM text), account members member_type 'account' + ref_did. weight_threshold
+-- is the threshold of the member's version. effective_until is when the member stopped
+-- (or will stop) counting: the earlier of its rotation block's time and its expires
+-- (NULL while neither applies). active: still in the current version and not expired as
+-- of the time of the last block this app has processed.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION authority_view(_name TEXT)
+RETURNS TABLE(
+  role             TEXT,
+  member_type      TEXT,
+  public_key       TEXT,
+  ref_did          TEXT,
+  weight           INT,
+  weight_threshold INT,
+  valid_from       INT,
+  valid_to         INT,
+  expires          TIMESTAMP,
+  meta             JSONB,
+  effective_until  TIMESTAMP,
+  active           BOOLEAN
+)
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  WITH head AS (
+    SELECT block_time(hive.app_get_current_block_num('lite_account'::hive.context_name)) AS t
+  ), members AS (
+    SELECT k.role, k.member_type, hive.public_key_to_string(k.public_key) AS public_key,
+           NULL::TEXT AS ref_did, k.weight, k.valid_from, k.valid_to, k.expires, k.meta
+    FROM lite_authority_key k WHERE k.name = _name
+    UNION ALL
+    SELECT a.role, 'account', NULL, a.ref_did, a.weight, a.valid_from, a.valid_to, NULL, NULL
+    FROM lite_authority_account a WHERE a.name = _name
+  )
+  SELECT m.role, m.member_type, m.public_key, m.ref_did, m.weight, t.weight_threshold,
+         m.valid_from, m.valid_to, m.expires, m.meta,
+         LEAST(block_time(m.valid_to), m.expires),
+         COALESCE(m.valid_to IS NULL AND (m.expires IS NULL OR m.expires > head.t), FALSE)
+  FROM members m
+  JOIN lite_authority_threshold t
+    ON t.name = _name AND t.role = m.role AND t.valid_from = m.valid_from
+  CROSS JOIN head
+  ORDER BY m.role, m.valid_from, m.member_type, m.public_key, m.ref_did
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Main loop — the generic framework driver (classic eternal CALL / bounded test form).
 -- Depends on the framework app `l2`: a lite account may delegate to an L1 account
 -- (account_auths with a did:hive member), and resolving that reads the framework's
@@ -518,8 +774,15 @@ CREATE OR REPLACE PROCEDURE process_blocks(_block_range hive.blocks_range)
 LANGUAGE plpgsql
 SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
+DECLARE
+  __last_op_id BIGINT := (SELECT max(l1_op_id) FROM l2_receipts);
 BEGIN
   PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block, current_schema());
+  -- l2_apply's authorization refusals (see auth_failed_prefix); op ids grow with the
+  -- block, so the receipts of this range are those past the previous maximum
+  UPDATE l2_receipts SET status = 'auth_failed'
+    WHERE l1_op_id > COALESCE(__last_op_id, -1) AND status = 'rejected'
+      AND starts_with(error, auth_failed_prefix());
 END
 $$;
 

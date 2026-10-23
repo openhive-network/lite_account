@@ -18,6 +18,13 @@ Scenarios:
                      'rejected' receipt (and no account); a dotted L1-style name is fine.
   name taken       : a second register_account for an existing lite name is rejected
                      and leaves the original account's keys in place.
+  default editors  : update_authority honors each role's editor roles (an app-defined
+                     'battle' role edited by posting; owner/posting edited by owner).
+  device members   : did:lite:devacct, a posting member with `expires` and `meta` --
+                     lazy expiry at the first block whose time reaches it, no expires on
+                     owner, meta shape/size refused, renewal by restatement, a posting
+                     key removing only itself (anything else posting-signed is
+                     auth_failed), and authority_view's history.
 
 register_account requires no L2 signature (L1-broadcaster-authorized, spec §A.3), so
 the L2 txs carry an empty signatures list and are posted under the relay's L1 posting
@@ -27,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta
 import subprocess
 import tempfile
 from pathlib import Path
@@ -88,8 +96,19 @@ def drive_to_head(haf_node, head: int) -> None:
 # --------------------------------------------------------------------------- #
 # op / authority builders
 # --------------------------------------------------------------------------- #
-def key_member(stm_key: str, weight: int = 1) -> dict:
-    return {"member": {"type": "secp256k1", "value": stm_key}, "weight": weight}
+def key_member(stm_key: str, weight: int = 1, expires: datetime | None = None,
+               meta: object = None) -> dict:
+    member = {"member": {"type": "secp256k1", "value": stm_key}, "weight": weight}
+    if expires is not None:
+        member["expires"] = iso_seconds(expires)
+    if meta is not None:
+        member["meta"] = meta
+    return member
+
+
+def iso_seconds(t: datetime) -> str:
+    """The L2 timestamp format: UTC seconds, no zone."""
+    return t.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def authority(key_stm_keys: list[str], threshold: int = 1, account_auths: list | None = None) -> dict:
@@ -151,6 +170,11 @@ def future_iso(node, minutes: int = 30) -> str:
                              format_=tt.TimeFormats.DEFAULT_FORMAT_WITH_MILLIS)[:19]
 
 
+def head_block_time(node) -> datetime:
+    """The head block's time as a naive UTC datetime (how HAF stores created_at)."""
+    return tt.Time.parse(node.api.database.get_dynamic_global_properties().time).replace(tzinfo=None)
+
+
 # --------------------------------------------------------------------------- #
 # queries
 # --------------------------------------------------------------------------- #
@@ -175,6 +199,30 @@ def receipt_status(session, name_in_op: str):
     return session.execute(
         text("SELECT status, error FROM lite_account.l2_receipts ORDER BY l1_op_id")
     ).fetchall()
+
+
+def block_time(session, block: int) -> datetime:
+    return session.execute(
+        text("SELECT created_at FROM hive.blocks_view WHERE num = :b"), {"b": block}
+    ).scalar()
+
+
+def first_block_at_or_after(session, t: datetime) -> int:
+    return session.execute(
+        text("SELECT min(num) FROM hive.blocks_view WHERE created_at >= :t"), {"t": t}
+    ).scalar()
+
+
+def receipts_after(session, block: int) -> list:
+    return session.execute(text(
+        "SELECT block_num, status, error FROM lite_account.l2_receipts WHERE block_num > :b ORDER BY l1_op_id"),
+        {"b": block}).fetchall()
+
+
+def authority_view(session, name: str) -> list:
+    return session.execute(
+        text("SELECT * FROM lite_account.authority_view(:n)"), {"n": name}
+    ).mappings().fetchall()
 
 
 def lite_account_exists(session, name: str) -> bool:
@@ -219,7 +267,10 @@ def test_lite_account_authority(haf_node) -> None:
     stranger = tt.Account("stranger")
     squat_owner = tt.Account("squat", secret="owner")    # re-registers soloacct's name
     squat_post = tt.Account("squat", secret="posting")
-    for acct in (solo_owner, solo_post, solo_post2):
+    dev_root = tt.Account("dev", secret="root")          # devacct's passkey-derived owner
+    dev_a = tt.Account("dev", secret="device-a")         # browser device keys (posting)
+    dev_b = tt.Account("dev", secret="device-b")
+    for acct in (solo_owner, solo_post, solo_post2, dev_root, dev_a, dev_b):
         wallet.api.import_key(acct.private_key)
 
     def broadcast(tx: dict) -> None:
@@ -388,3 +439,126 @@ def test_lite_account_authority(haf_node) -> None:
     assert phase2.count("applied") == 3, phase2
     assert phase2.count("auth_failed") == 2, phase2
     assert phase2.count("rejected") == 1, phase2
+
+    # ----------------------------------------------------------------------- #
+    # Device members: a posting key member with `expires` (lazy, block-time) and `meta`
+    # (uninterpreted client object). expires is chosen ahead on the 3-second block grid
+    # and checked at the block before and the first block at or after it.
+    # ----------------------------------------------------------------------- #
+    meta_b = {"kind": "device", "signer": "https://signer.hive.blog", "label": "Chrome on Mac"}
+    expires_b = head_block_time(init_node) + timedelta(seconds=90)
+
+    def devacct_posting(*members: dict, threshold: int = 1) -> dict:
+        return {"weight_threshold": threshold, "key_auths": list(members), "account_auths": []}
+
+    a_member = key_member(dev_a.public_key)
+    b_member = key_member(dev_b.public_key, expires=expires_b, meta=meta_b)
+
+    # every tx gets its own expiration: a refused posting-signed edit has already claimed
+    # its digest, so an identical op signed by someone else must not share it
+    exp_minutes = iter(range(20, 60))
+
+    def update(role: str, auth: dict, signing_keys: list[str]) -> None:
+        broadcast(signed_tx(session, sign, [update_authority_op("devacct", role, auth)],
+                            future_iso(init_node, next(exp_minutes)), signing_keys))
+
+    broadcast(register_tx("devacct", owner=authority([dev_root.public_key]),
+                          posting=authority([dev_a.public_key]), expiration=future_iso(init_node)))
+    # 1. owner adds device B with expires + meta -> applied
+    update("posting", devacct_posting(a_member, b_member), [dev_root.public_key])
+    # 2. expires on owner -> rejected (an account must never lock itself out)
+    update("owner", devacct_posting(key_member(dev_root.public_key, expires=expires_b)),
+           [dev_root.public_key])
+    # 3. meta that is not an object -> rejected
+    update("posting", devacct_posting(a_member, key_member(dev_b.public_key, meta="laptop")),
+           [dev_root.public_key])
+    # 4. meta over 2048 JCS bytes -> rejected
+    update("posting", devacct_posting(a_member, key_member(dev_b.public_key, meta={"label": "x" * 2100})),
+           [dev_root.public_key])
+
+    while head_block_time(init_node) <= expires_b + timedelta(seconds=6):
+        init_node.wait_number_of_blocks(1)
+    head3 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head3)
+    drive_to_head(haf_node, head3)
+
+    phase3 = receipts_after(session, head2)
+    assert [r[1] for r in phase3] == ["applied", "applied", "rejected", "rejected", "rejected"], phase3
+    added_at = phase3[1][0]
+    assert "owner key member may not carry expires" in phase3[2][2], phase3
+    assert "meta must be an object" in phase3[3][2], phase3
+    assert "meta exceeds 2048 bytes" in phase3[4][2], phase3
+
+    # lazy expiry: B counts while the block's time is before expires_b, not from the
+    # first block whose time reaches it; nothing else about the account changes
+    expiry_block = first_block_at_or_after(session, expires_b)
+    assert expiry_block - 1 >= added_at, (expiry_block, added_at)
+    assert block_time(session, expiry_block - 1) < expires_b <= block_time(session, expiry_block)
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], expiry_block - 1) is True
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], expiry_block) is False
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], head3) is False
+    assert resolve(session, "did:lite:devacct", "posting", [dev_a.public_key], head3) is True
+    assert resolve(session, "did:lite:devacct", "owner", [dev_root.public_key], head3) is True
+    # the refused edits left owner and posting at their last applied versions
+    view = authority_view(session, "devacct")
+    assert [(r["public_key"], r["valid_to"]) for r in view if r["role"] == "owner"] == [(dev_root.public_key, None)]
+    assert sorted((r["public_key"], r["valid_from"]) for r in view
+                  if r["role"] == "posting" and r["valid_to"] is None) == \
+        sorted([(dev_a.public_key, added_at), (dev_b.public_key, added_at)])
+
+    # renewal: the owner restates the member set with a later expires for B
+    renewed_b = key_member(dev_b.public_key, expires=expires_b + timedelta(days=1), meta=meta_b)
+    update("posting", devacct_posting(a_member, renewed_b), [dev_root.public_key])
+    # posting-signed edits other than a key removing itself -> auth_failed:
+    stranger_member = key_member(stranger.public_key)
+    update("posting", devacct_posting(a_member, renewed_b, stranger_member), [dev_a.public_key])  # adds a key
+    update("posting", devacct_posting(renewed_b, threshold=2), [dev_a.public_key])  # removes itself + threshold
+    extended_b = key_member(dev_b.public_key, expires=expires_b + timedelta(days=2), meta=meta_b)
+    update("posting", devacct_posting(a_member, extended_b), [dev_b.public_key])  # extends its expires
+    update("posting", devacct_posting(a_member), [dev_a.public_key])  # removes a key that did not sign
+    # ... and B removing itself -> applied
+    update("posting", devacct_posting(a_member), [dev_b.public_key])
+
+    init_node.wait_number_of_blocks(3)
+    head4 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head4)
+    drive_to_head(haf_node, head4)
+
+    phase4 = receipts_after(session, head3)
+    assert [r[1] for r in phase4] == \
+        ["applied", "auth_failed", "auth_failed", "auth_failed", "auth_failed", "applied"], phase4
+    renewed_at, removed_at = phase4[0][0], phase4[5][0]
+
+    # renewal: B resolves again from the renewal block on; the expired row closed there
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], renewed_at - 1) is False
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], renewed_at) is True
+    # self-removal: B no longer resolves from that block on; A is untouched
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], removed_at - 1) is True
+    assert resolve(session, "did:lite:devacct", "posting", [dev_b.public_key], removed_at) is False
+    assert resolve(session, "did:lite:devacct", "posting", [dev_a.public_key], head4) is True
+    assert resolve(session, "did:lite:devacct", "posting", [stranger.public_key], head4) is False
+
+    view = authority_view(session, "devacct")
+    posting = [r for r in view if r["role"] == "posting"]
+    # the auth_failed edits wrote no version: only the renewal and the removal did
+    assert sorted({r["valid_from"] for r in posting if r["valid_from"] > added_at}) == [renewed_at, removed_at]
+    assert [r["public_key"] for r in posting if r["valid_from"] == removed_at] == [dev_a.public_key]
+
+    b_rows = sorted((r for r in posting if r["public_key"] == dev_b.public_key), key=lambda r: r["valid_from"])
+    assert [(r["valid_from"], r["valid_to"]) for r in b_rows] == [(added_at, renewed_at), (renewed_at, removed_at)]
+    for row in b_rows:
+        assert row["meta"] == meta_b
+        assert row["member_type"] == "secp256k1" and row["weight"] == 1 and row["weight_threshold"] == 1
+        assert row["active"] is False
+    # effective_until = the earlier of expires and the rotation block's time
+    assert b_rows[0]["expires"] == expires_b
+    assert b_rows[0]["effective_until"] == expires_b               # expired before its rotation
+    assert b_rows[1]["expires"] == expires_b + timedelta(days=1)
+    assert b_rows[1]["effective_until"] == block_time(session, removed_at)   # removed before expiry
+
+    a_now = [r for r in posting if r["public_key"] == dev_a.public_key and r["valid_to"] is None]
+    assert len(a_now) == 1 and a_now[0]["active"] is True
+    assert a_now[0]["expires"] is None and a_now[0]["meta"] is None and a_now[0]["effective_until"] is None
+    a_rotated = [r for r in posting if r["public_key"] == dev_a.public_key and r["valid_to"] == renewed_at]
+    assert len(a_rotated) == 1 and a_rotated[0]["active"] is False
+    assert a_rotated[0]["effective_until"] == block_time(session, renewed_at)

@@ -51,8 +51,53 @@ block-stamped authority rows). Uniqueness is one-way: L1 does not know lite name
 L1 account of the same name may still appear later. Violations yield a `rejected` receipt.
 
 Deferred to M2: `attest_post` + `content_hash` (instant-comment spec §A.4–A.6),
-same-tx lazy registration, `update_authority`, additional proof-typed members, and the
-hivemind attestation integration.
+same-tx lazy registration, additional proof-typed members, and the hivemind attestation
+integration.
+
+## Authority members: expiry, provenance, self-removal
+
+`update_authority` (`args: {name, role, authority}`) replaces the role's authority with
+the supplied object as a new block-versioned version. A key member may carry two optional
+fields, both part of the signed authority object and so of the version:
+
+```
+{ "member": { "type": "secp256k1", "value": "STM…" }, "weight": 1,
+  "expires": "2027-01-21T12:00:00",
+  "meta": { "kind": "device", "signer": "https://signer.hive.blog", "label": "Chrome on Mac" } }
+```
+
+- `expires` — UTC, seconds, no zone (the L2 `expiration` format). Refused on role
+  `owner`, so an account can never lock itself out.
+- `meta` — any JSON object of at most 2048 bytes in JCS (RFC 8785) form, stored verbatim
+  and never interpreted. The client convention is `kind` (passkey / device / backup),
+  `signer` (the signer origin) and `label`; never a credential id.
+
+A malformed `expires` or `meta` (or either on an `account_auths` member) yields a
+`rejected` receipt.
+
+**Expiry is lazy**: nothing runs per block. The resolver counts a member only while the
+time of the block it is evaluated at is before `expires`; an expired member contributes no
+weight, and a role whose remaining members cannot meet its threshold is unsatisfiable
+until an editor rotates it. The expired row stays open until the next rotation of the
+role closes it, so the version history is exact. Renewal is a restatement of the member
+set with a later `expires`; removal is a restatement without the key.
+
+**Posting self-removal**: besides owner, a posting-signed `update_authority` on role
+`posting` is accepted when it is exactly the current posting authority with the key
+members whose keys signed removed (same `weight_threshold`, every other member identical
+in weight, `expires` and `meta`, account members unchanged) — sign-out removes a device
+key with that key alone. Any other posting-signed edit (an addition, a replacement, a
+changed `expires` or threshold, removing a key that did not sign) yields an `auth_failed`
+receipt and changes nothing. This uses the l2_framework's three-argument
+`l2_apply(op, block_num, signer_keys)`; the refusal raised there is recorded as
+`auth_failed` by this app's `process_blocks`.
+
+**Read**: `lite_account.authority_view(name)` returns one row per current or historical
+member: `role`, `member_type`, `public_key` (STM text; account members have
+`member_type = 'account'` and `ref_did` instead), `weight`, `weight_threshold`,
+`valid_from`, `valid_to`, `expires`, `meta`, `effective_until` (the earlier of the
+rotation block's time and `expires`) and `active` (in the current version and not expired
+at the time of the app's last processed block).
 
 ## Test
 
