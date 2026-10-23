@@ -717,6 +717,9 @@ SELECT l2.register_resolver('lite', 'lite_account.lite_resolve');
 -- (NULL while neither applies). active: still in the current version and not expired as
 -- of the time of the last block this app has processed.
 -- ---------------------------------------------------------------------------
+-- SECURITY DEFINER: a read API for other roles (the gateway's GET /names/{name}/authority,
+-- a hivemind wrapper), which need only EXECUTE; the app's tables and context views are read
+-- as the installing owner. search_path is pinned above, as the definer rule requires.
 CREATE OR REPLACE FUNCTION authority_view(_name TEXT)
 RETURNS TABLE(
   role             TEXT,
@@ -734,6 +737,7 @@ RETURNS TABLE(
 )
 LANGUAGE sql
 STABLE
+SECURITY DEFINER
 SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
   WITH head AS (
