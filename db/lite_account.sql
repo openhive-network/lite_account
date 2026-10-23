@@ -173,6 +173,53 @@ BEGIN
 END
 $$;
 
+-- ---------------------------------------------------------------------------
+-- Schema upgrades. Re-running the installer is how an installed node is upgraded, and
+-- the block above returns early once the context exists, so a changed CREATE TABLE never
+-- reaches a deployed database. RULE: a column added to an existing table is ALSO listed
+-- in the block below (a constraint gets an equivalent guarded statement there), never
+-- only in its CREATE TABLE. Everything here must be a no-op on the current schema, and
+-- it runs before any function that depends on it is (re)created.
+--
+-- The tables are registered with HAF, whose event trigger refuses ANY ALTER TABLE on
+-- them (even an `ADD COLUMN IF NOT EXISTS` that changes nothing) while their shadow
+-- tables hold reversible-block rows -- always the case on a live forking node. Hence
+-- the ALTER runs only when a column is actually missing, after detaching the context:
+-- that rewinds it to the last irreversible block (emptying the shadow tables), and the
+-- app loop re-attaches it and reprocesses those few blocks once it runs again.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  __schema VARCHAR;
+  __alter  RECORD;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  FOR __alter IN
+    SELECT c.tbl, string_agg(format('ADD COLUMN %I %s', c.col, c.typ), ', ') AS adds
+    FROM (VALUES
+      -- key member expiry + client metadata; existing rows stay NULL (no expiry)
+      ('lite_authority_key', 'expires', 'TIMESTAMP'),
+      ('lite_authority_key', 'meta',    'JSONB')
+    ) AS c(tbl, col, typ)
+    WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns ic
+                      WHERE ic.table_schema = __schema AND ic.table_name = c.tbl
+                        AND ic.column_name = c.col)
+    GROUP BY c.tbl
+  LOOP
+    IF hive.app_context_is_attached(__schema) THEN
+      PERFORM hive.app_context_detach(__schema);
+      RAISE NOTICE 'Context % detached for the schema upgrade; the app re-attaches it.', __schema;
+    END IF;
+    EXECUTE format('ALTER TABLE %I.%I %s', __schema, __alter.tbl, __alter.adds);
+    RAISE NOTICE 'Upgraded %.%: %', __schema, __alter.tbl, __alter.adds;
+  END LOOP;
+END
+$$;
+
+-- the pre-signer-keys l2_apply: the framework calls the three-argument one when it
+-- exists, so the old overload (no posting self-removal check) would only linger
+DROP FUNCTION IF EXISTS l2_apply(JSONB, INT);
+
 -- The custom_json id this installation listens on (see app_config above).
 CREATE OR REPLACE FUNCTION custom_json_id()
 RETURNS TEXT
