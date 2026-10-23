@@ -34,6 +34,21 @@ The schema, HAF context, custom_json id, and in-body `app` field are all `lite_a
 (the framework driver requires them equal). The resolver is registered under the DID
 **method** `lite` (`did:lite:<name>`).
 
+### Upgrading an installed node
+
+Re-run `scripts/install_app.sh` with the same options (haf_api_node's `lite_account.yaml`
+does this on every `docker compose up`). It keeps the existing context and data, replaces
+the functions, and applies the schema upgrades listed in `db/lite_account.sql`. For
+example, `lite_authority_key` gains `expires` and `meta` with `NULL` in existing rows, so
+already-registered members stay unexpiring. Only an upgrade that is actually needed
+changes anything. HAF refuses structure changes to registered tables while reversible
+blocks are unrewound, so the installer first detaches the context. That rewinds the
+context to its last irreversible block, and the app re-attaches it and reprocesses those
+blocks on its next run. Re-running the installer on a current schema changes nothing.
+
+A change that adds a column or constraint to an existing table must add it to that
+upgrade block as well. Changing only the `CREATE TABLE` never reaches an installed node.
+
 ## Scope (M1 — authority layer first)
 
 Implemented: the `register_account` op, the temporal lite authority tables

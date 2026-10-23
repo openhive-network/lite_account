@@ -35,15 +35,21 @@ run() {  # name command...
 }
 
 step_install() {
+    # Into a scratch copy: haf_block_log is the template the e2e harness clones each
+    # test's database from, so installing there would hand the e2e an installed app.
+    local db=install_check admin="${db_url%/*}/postgres" url="${db_url%/*}/install_check"
+    psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE IF EXISTS $db" \
+        -c "CREATE DATABASE $db TEMPLATE haf_block_log" || return 1
     # The framework first (the app's install needs schema l2), as the e2e does.
-    /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
-    scripts/install_app.sh "--postgres-url=$db_url" || return 1
+    /l2_framework/scripts/install_app.sh "--postgres-url=$url" || return 1
+    scripts/install_app.sh "--postgres-url=$url" || return 1
     # Reinstall over an installed framework (what a haf_api_node `up` does): it must
     # notice the context and skip, not fail.
-    scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-again.log" 2>&1 || {
+    scripts/install_app.sh "--postgres-url=$url" > "$out/install-again.log" 2>&1 || {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE $db"
 }
 
 step_e2e() {
