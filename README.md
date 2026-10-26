@@ -114,6 +114,28 @@ member: `role`, `member_type`, `public_key` (STM text; account members have
 rotation block's time and `expires`) and `active` (in the current version and not expired
 at the time of the app's last processed block).
 
+## Linking a graduated lite account
+
+When a lite account graduates to an L1 account, `link` records which L1 account it became:
+
+```
+{ "method": "link", "args": { "name": "<lite name>", "account": "<L1 name>" } }
+```
+
+- Authorized by the lite account's `posting` authority. Any other signer yields an
+  `auth_failed` receipt.
+- Applied only if the lite account exists and `account` is an existing L1 account as of
+  the op's block (the same fork-aware check as the register-name rule). Otherwise the
+  receipt is `rejected`.
+- One binding per lite account. A second `link` is `rejected`, and the first binding stands.
+- The lite identity stays valid. `did:lite:<name>` keeps resolving through its own keys,
+  and `authority_view` is unchanged.
+
+**Read**: `lite_account.linked_account(name)` returns `(account, block_num)`, the linked L1
+account and the block of the link. It returns no row while the account is unlinked. The
+binding is stored in `lite_accounts.linked_account` / `linked_block`, and an upgraded node
+adds those columns with `NULL` (unlinked) in existing rows.
+
 ## Test
 
 `tests/integration/test_lite_account.py` runs under the HAF test-tools harness against

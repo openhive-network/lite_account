@@ -25,11 +25,16 @@ Scenarios:
                      owner, meta shape/size refused, renewal by restatement, a posting
                      key removing only itself (anything else posting-signed is
                      auth_failed), and authority_view's history.
+  link             : a posting-signed `link` binds soloacct to the L1 account l1deleg once
+                     (linked_account() reads it, the lite posting key still resolves); a
+                     re-link, a target that is no L1 account, and an owner-signed link
+                     are refused.
   upgrade          : (test_upgrade_from_91ef0ffc) accounts registered under the schema of
                      master 91ef0ffc (tests/fixtures/schema-91ef0ffc.sql, no key-member
                      expires/meta) survive re-running the current installer on the
                      live context: same verdicts, authority_view shows them unexpiring, the
-                     app keeps processing blocks; a second run is a no-op.
+                     app keeps processing blocks, lite_accounts gains the link columns
+                     with every existing account unlinked; a second run is a no-op.
 
 register_account requires no L2 signature (L1-broadcaster-authorized, spec §A.3), so
 the L2 txs carry an empty signatures list and are posted under the relay's L1 posting
@@ -46,6 +51,7 @@ from pathlib import Path
 
 import test_tools as tt
 from schemas.operations.custom_json_operation import CustomJsonOperation
+from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
@@ -156,6 +162,10 @@ def update_authority_op(name: str, role: str, auth: dict) -> dict:
     return {"method": "update_authority", "args": {"name": name, "role": role, "authority": auth}}
 
 
+def link_op(name: str, account: str) -> dict[str, object]:
+    return {"method": "link", "args": {"name": name, "account": account}}
+
+
 def create_key_type_op(role: str, editor_roles: list[str]) -> dict:
     return {"method": "create_new_key_type", "args": {"role": role, "editor_roles": editor_roles}}
 
@@ -248,6 +258,11 @@ def authority_view(session, name: str) -> list:
     return session.execute(
         text("SELECT * FROM lite_account.authority_view(:n)"), {"n": name}
     ).mappings().fetchall()
+
+
+def linked_account(session: Session, name: str) -> list[tuple[object, ...]]:
+    return [tuple(r) for r in session.execute(
+        text("SELECT account, block_num FROM lite_account.linked_account(:n)"), {"n": name}).fetchall()]
 
 
 def columns(session, table: str) -> list[str]:
@@ -595,6 +610,42 @@ def test_lite_account_authority(haf_node) -> None:
     assert len(a_rotated) == 1 and a_rotated[0]["active"] is False
     assert a_rotated[0]["effective_until"] == block_time(session, renewed_at)
 
+    # ----------------------------------------------------------------------- #
+    # link: a lite account names the L1 account it graduated to, once, posting-signed.
+    # soloacct's posting key is solo_post2 since the rotation; dotted.acct's is solo_post.
+    # ----------------------------------------------------------------------- #
+    def link(name: str, account: str, signing_keys: list[str]) -> None:
+        broadcast(signed_tx(session, sign, [link_op(name, account)],
+                            future_iso(init_node, next(exp_minutes)), signing_keys))
+
+    assert linked_account(session, "soloacct") == []
+    link("soloacct", "l1deleg", [solo_post2.public_key])      # applied
+    link("soloacct", "initminer", [solo_post2.public_key])    # re-link -> rejected
+    link("devacct", "nosuchacct", [dev_a.public_key])         # no such L1 account -> rejected
+    link("devacct", "msacct", [dev_a.public_key])             # a lite name, not L1 -> rejected
+    link("dotted.acct", "l1deleg", [solo_owner.public_key])   # owner, not posting -> auth_failed
+
+    init_node.wait_number_of_blocks(3)
+    head5 = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head5)
+    drive_to_head(haf_node, head5)
+
+    phase5 = receipts_after(session, head4)
+    assert [r[1] for r in phase5] == ["applied", "rejected", "rejected", "rejected", "auth_failed"], phase5
+    linked_at = phase5[0][0]
+    assert "soloacct is already linked to l1deleg" in phase5[1][2], phase5
+    assert "link target nosuchacct is not a Hive account" in phase5[2][2], phase5
+    assert "link target msacct is not a Hive account" in phase5[3][2], phase5
+
+    # the first binding stands; the refused links bound nothing
+    assert linked_account(session, "soloacct") == [("l1deleg", linked_at)]
+    assert linked_account(session, "devacct") == []
+    assert linked_account(session, "dotted.acct") == []
+    assert linked_account(session, "nope") == []
+    # the lite identity stays valid after the link
+    assert resolve(session, "did:lite:soloacct", "posting", [solo_post2.public_key], head5) is True
+    assert resolve(session, "did:lite:soloacct", "owner", [solo_owner.public_key], head5) is True
+
 
 def test_upgrade_from_91ef0ffc(haf_node) -> None:
     """Re-running the installer over the pre-expires/meta schema upgrades it in place."""
@@ -609,6 +660,7 @@ def test_upgrade_from_91ef0ffc(haf_node) -> None:
     install_old_app(url)
     assert columns(session, "lite_authority_key") == \
         ["name", "role", "member_type", "public_key", "weight", "valid_from", "valid_to"]
+    assert columns(session, "lite_accounts") == ["name", "created_block"]
     session.commit()
 
     wallet = tt.Wallet(attach_to=init_node)
@@ -662,6 +714,7 @@ def test_upgrade_from_91ef0ffc(haf_node) -> None:
 
     install_app(url)
     assert columns(session, "lite_authority_key")[-2:] == ["expires", "meta"]
+    assert columns(session, "lite_accounts") == ["name", "created_block", "linked_account", "linked_block"]
     # the upgraded schema is a fresh install's: the old two-argument l2_apply is gone
     assert session.execute(text(
         "SELECT to_regprocedure('lite_account.l2_apply(jsonb, integer)') IS NULL")).scalar() is True
@@ -693,6 +746,11 @@ def test_upgrade_from_91ef0ffc(haf_node) -> None:
             assert row["valid_from"] == created[name] and row["valid_to"] is None, row
     assert [r["weight_threshold"] for r in view["oldms"] if r["role"] == "posting"] == [2, 2]
     assert verdicts() == cases
+    for name in created:
+        assert linked_account(session, name) == [], name
+    assert session.execute(text(
+        "SELECT count(*) FROM lite_account.lite_accounts WHERE linked_account IS NOT NULL OR linked_block IS NOT NULL"
+    )).scalar() == 0
     session.commit()
 
     # a second run over the now-current schema, on the attached live context, changes nothing
