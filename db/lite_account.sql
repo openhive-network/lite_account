@@ -6,7 +6,7 @@
 -- model as L1 accounts: per-role weight_threshold + weighted key members + weighted
 -- account members that may delegate to any account type (recursive, cross-type).
 --
--- Scope (authority layer): the `register_account` and `update_authority` ops +
+-- Scope (authority layer): the `register_account`, `update_authority` and `link` ops +
 -- temporal lite authority tables + the `lite` resolver registered with the framework,
 -- exercised through l2.resolve_authority. Roles are app-extensible (see below).
 -- attest_post / content_hash / same-tx lazy registration / hivemind integration are a
@@ -73,10 +73,13 @@ BEGIN
     RAISE NOTICE 'Context % starts at block % (earlier blocks are not scanned).', __schema, __first_block;
   END IF;
 
-  -- the lite-account registry: one row per created lite account (name uniqueness)
+  -- the lite-account registry: one row per created lite account (name uniqueness).
+  -- linked_account / linked_block: the L1 account it graduated to, set once by `link`.
   CREATE TABLE IF NOT EXISTS lite_accounts (
-    name          TEXT NOT NULL,
-    created_block INT  NOT NULL,
+    name           TEXT NOT NULL,
+    created_block  INT  NOT NULL,
+    linked_account TEXT,
+    linked_block   INT,
     CONSTRAINT pk_lite_accounts PRIMARY KEY (name)
   );
   PERFORM hive.app_register_table(__schema, 'lite_accounts', __schema);
@@ -199,7 +202,10 @@ BEGIN
     FROM (VALUES
       -- key member expiry + client metadata; existing rows stay NULL (no expiry)
       ('lite_authority_key', 'expires', 'TIMESTAMP'),
-      ('lite_authority_key', 'meta',    'JSONB')
+      ('lite_authority_key', 'meta',    'JSONB'),
+      -- the graduated L1 account (link); existing accounts stay NULL (unlinked)
+      ('lite_accounts', 'linked_account', 'TEXT'),
+      ('lite_accounts', 'linked_block',   'INT')
     ) AS c(tbl, col, typ)
     WHERE NOT EXISTS (SELECT 1 FROM information_schema.columns ic
                       WHERE ic.table_schema = __schema AND ic.table_name = c.tbl
@@ -501,6 +507,8 @@ $$;
 --                          a posting key may remove itself (D4). That edit is narrowed in
 --                          l2_apply, which knows the signer keys; this callback only says
 --                          the transaction may proceed that far.
+--   link                 : binds the lite account to the L1 account it graduated to ->
+--                          the lite account's posting authority.
 CREATE OR REPLACE FUNCTION l2_op_authority(_op JSONB)
 RETURNS TABLE(account TEXT, role TEXT, alt_group INT)
 LANGUAGE plpgsql
@@ -528,6 +536,9 @@ BEGIN
     RETURN QUERY
       SELECT 'did:lite:' || (_op->'args'->>'name'), er, 0
       FROM unnest(__editors) AS er;
+
+  ELSIF _op->>'method' = 'link' THEN
+    RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'name'), 'posting'::TEXT, 0;
 
   ELSE
     RAISE EXCEPTION 'unknown lite_account method: %', _op->>'method';
@@ -593,6 +604,8 @@ DECLARE
   __name    TEXT;
   __role    TEXT;
   __editors TEXT[];
+  __account TEXT;
+  __linked  TEXT;
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     __name := _op->'args'->>'name';
@@ -659,6 +672,23 @@ BEGIN
     -- re-version (name, role) at this block from the supplied authority (this also
     -- creates the per-account authority the first time the role is set on the account)
     PERFORM store_authority(__name, __role, _op->'args'->'authority', _block_num);
+
+  ELSIF _op->>'method' = 'link' THEN
+    __name := _op->'args'->>'name';
+    __account := _op->'args'->>'account';
+    IF NOT EXISTS (SELECT 1 FROM lite_accounts WHERE name = __name) THEN
+      RAISE EXCEPTION 'lite_account: link for unknown account %', __name;
+    END IF;
+    IF __account IS NULL OR NOT l1_account_exists(__account, _block_num) THEN
+      RAISE EXCEPTION 'lite_account: link target % is not a Hive account', __account;
+    END IF;
+    -- one binding per lite account: the first link stands
+    SELECT linked_account INTO __linked FROM lite_accounts WHERE name = __name;
+    IF __linked IS NOT NULL THEN
+      RAISE EXCEPTION 'lite_account: % is already linked to %', __name, __linked;
+    END IF;
+    UPDATE lite_accounts SET linked_account = __account, linked_block = _block_num
+      WHERE name = __name;
   END IF;
 END
 $$;
@@ -806,6 +836,20 @@ AS $$
     ON t.name = _name AND t.role = m.role AND t.valid_from = m.valid_from
   CROSS JOIN head
   ORDER BY m.role, m.valid_from, m.member_type, m.public_key, m.ref_did
+$$;
+
+-- Read: the L1 account a lite account was linked to and the block of the link; no row
+-- while it is unlinked (or unknown). SECURITY DEFINER for the same reason as
+-- authority_view.
+CREATE OR REPLACE FUNCTION linked_account(_name TEXT)
+RETURNS TABLE(account TEXT, block_num INT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  SELECT linked_account, linked_block FROM lite_accounts
+  WHERE name = _name AND linked_account IS NOT NULL
 $$;
 
 -- ---------------------------------------------------------------------------
