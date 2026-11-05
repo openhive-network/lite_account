@@ -46,6 +46,14 @@ blocks are unrewound, so the installer first detaches the context. That rewinds 
 context to its last irreversible block, and the app re-attaches it and reprocesses those
 blocks on its next run. Re-running the installer on a current schema changes nothing.
 
+A context installed before it had synchronization stages (`hafd.contexts.stages` empty)
+is handed one block per iteration, so a sync from far behind head crawls. HAF has no API
+to change a context's stages, so the installer sets them directly (the same
+`MASSIVE_PROCESSING` + `live` stages a fresh install creates: ranges of up to 10k blocks
+while more than 101 blocks behind head). No reinstall or resync is needed; a running app
+picks them up at its next iteration. The installer also opts the context into HAF's early
+block processing where the HAF has it.
+
 A change that adds a column or constraint to an existing table must add it to that
 upgrade block as well. Changing only the `CREATE TABLE` never reaches an installed node.
 

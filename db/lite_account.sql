@@ -34,6 +34,20 @@
 -- ---------------------------------------------------------------------------
 -- Context + tables
 -- ---------------------------------------------------------------------------
+-- The context's synchronization stages, as l2's: ranges of up to 10k blocks while it is
+-- more than 101 blocks behind head, one block at a time near it. A context without
+-- stages is handed one block per iteration and attached/detached around each.
+CREATE OR REPLACE FUNCTION synchronization_stages()
+RETURNS hive.application_stages
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT ARRAY[
+    hive.stage('MASSIVE_PROCESSING', 101, 10000, '10 seconds'),
+    hive.live_stage()
+  ]::hive.application_stages
+$$;
+
 DO $$
 DECLARE
   __schema VARCHAR;
@@ -53,8 +67,8 @@ BEGIN
   -- irreversible block): blocks before it are never scanned. Only sound when no op of this
   -- app can precede it (a fresh deployment, or a new custom_json namespace); L1 history the
   -- app relies on (authorities, accounts) comes from the framework, which always syncs from
-  -- genesis. HAF lets the block be set only while the context is detached; the first
-  -- app_next_iteration attaches it.
+  -- genesis. HAF lets the block be set only while the context is detached, as a context
+  -- created with stages starts; app_next_iteration attaches it when it reaches live.
   __start_block := NULLIF(current_setting('custom.start_block', true), '');
   IF __start_block IS NOT NULL THEN
     IF __start_block = 'head' THEN
@@ -66,7 +80,7 @@ BEGIN
 
   PERFORM hive.app_create_context(
     _name => __schema, _schema => __schema, _is_forking => __is_forking,
-    _is_attached => (__first_block IS NULL OR __first_block <= 1)
+    _stages => synchronization_stages()
   );
   IF __first_block IS NOT NULL AND __first_block > 1 THEN
     PERFORM hive.app_set_current_block_num(__schema, __first_block - 1);
@@ -221,6 +235,33 @@ BEGIN
     EXECUTE format('ALTER TABLE %I.%I %s', __schema, __alter.tbl, __alter.adds);
     RAISE NOTICE 'Upgraded %.%: %', __schema, __alter.tbl, __alter.adds;
   END LOOP;
+
+  -- A context created before it had stages (see synchronization_stages). HAF has no API
+  -- to change a context's stages; its loop re-reads the column at every iteration, so a
+  -- running app switches to them at its next one.
+  UPDATE hafd.contexts SET stages = synchronization_stages()
+  WHERE name = __schema AND stages IS NULL;
+  IF FOUND THEN
+    RAISE NOTICE 'Context % given synchronization stages %', __schema, synchronization_stages();
+  END IF;
+END
+$$;
+
+-- Block processing reads hafd.operations by block range, hafd.blocks by number and
+-- hafd.accounts by name, besides the framework's and this app's own tables: all indexes
+-- HAF keeps through a keep-monotonic massive sync, so the context may process blocks while
+-- hived still replays (it still never runs ahead of `l2`). Outside the creation block so
+-- a reinstall opts in as well; a HAF without the call processes blocks once it is ready.
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  IF to_regprocedure('hive.app_context_set_early_block_processing(hive.contexts_group, boolean)') IS NOT NULL THEN
+    PERFORM hive.app_context_set_early_block_processing(ARRAY[__schema]::hive.contexts_group);
+  ELSE
+    RAISE NOTICE 'HAF has no hive.app_context_set_early_block_processing(); % processes blocks once HAF is ready', __schema;
+  END IF;
 END
 $$;
 
@@ -873,8 +914,28 @@ SET search_path TO lite_account, l2, hive, hafd, public
 AS $$
 DECLARE
   __last_op_id BIGINT := (SELECT max(l1_op_id) FROM l2_receipts);
+  __app        TEXT   := custom_json_id();
+  __first      INT    := _block_range.first_block;
+  __op_block   INT;
 BEGIN
-  PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block, current_schema());
+  -- l2.process_block_range prunes the dedup set and the multi-part buffer as of its LAST
+  -- block before it applies any op, so one call over a range that crosses an expiration
+  -- would forget a digest a duplicate earlier in the range must still collide with. Each
+  -- call therefore ends at a block carrying this app's ops: those ops see exactly the
+  -- pruning a block-by-block sync gives them, and blocks without ops cost no extra call.
+  FOR __op_block IN
+    SELECT DISTINCT ov.block_num
+    FROM operations_view ov
+    WHERE ov.block_num BETWEEN _block_range.first_block AND _block_range.last_block
+      AND ov.custom_json_type_id = (SELECT id FROM hafd.custom_json_types WHERE custom_json_id = __app)
+    ORDER BY ov.block_num
+  LOOP
+    PERFORM l2.process_block_range(__app, __first, __op_block, current_schema());
+    __first := __op_block + 1;
+  END LOOP;
+  IF __first <= _block_range.last_block THEN
+    PERFORM l2.process_block_range(__app, __first, _block_range.last_block, current_schema());
+  END IF;
   -- l2_apply's authorization refusals (see auth_failed_prefix); op ids grow with the
   -- block, so the receipts of this range are those past the previous maximum
   UPDATE l2_receipts SET status = 'auth_failed'
