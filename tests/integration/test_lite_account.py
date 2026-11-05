@@ -29,6 +29,11 @@ Scenarios:
                      (linked_account() reads it, the lite posting key still resolves); a
                      re-link, a target that is no L1 account, and an owner-signed link
                      are refused.
+  sync stages      : a fresh install's context has the MASSIVE_PROCESSING + live stages,
+                     and an upgrade gives them to a context created without.
+  range == blocks  : (test_range_matches_block_by_block) process_blocks over multi-block
+                     ranges, one of them crossing an L2 expiration between a tx and its
+                     duplicate, leaves the app's tables as block-by-block processing does.
   upgrade          : (test_upgrade_from_91ef0ffc) accounts registered under the schema of
                      master 91ef0ffc (tests/fixtures/schema-91ef0ffc.sql, no key-member
                      expires/meta) survive re-running the current installer on the
@@ -48,12 +53,14 @@ from datetime import datetime, timedelta
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import test_tools as tt
 from schemas.operations.custom_json_operation import CustomJsonOperation
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
+from haf_local_tools.haf_node import HafNode
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
 from haf_local_tools.system.haf import connect_nodes
 
@@ -272,6 +279,39 @@ def columns(session, table: str) -> list[str]:
         " AND column_name <> 'hive_rowid' ORDER BY ordinal_position"), {"s": SCHEMA, "t": table}).scalars())
 
 
+def context_stages(session: Session) -> list[str]:
+    return list(session.execute(text(
+        "SELECT (s).name FROM hafd.contexts c, unnest(c.stages) WITH ORDINALITY AS u(s, i)"
+        " WHERE c.name = :c ORDER BY i"), {"c": SCHEMA}).scalars())
+
+
+# The tables block processing writes (the app's own and the framework's per-app ones).
+PROCESSED_TABLES = ["lite_accounts", "lite_authority_threshold", "lite_authority_key",
+                    "lite_authority_account", "lite_key_types",
+                    "l2_seen_digests", "l2_receipts", "l2_multipart_parts"]
+
+
+def processed_state(session: Session) -> dict[str, list[dict[str, Any]]]:
+    """The rows of PROCESSED_TABLES, without HAF's hive_rowid (it numbers inserts)."""
+    return {t: session.execute(text(
+        f"SELECT COALESCE(jsonb_agg(to_jsonb(r) - 'hive_rowid' ORDER BY (to_jsonb(r) - 'hive_rowid')::text), '[]')"
+        f" FROM {SCHEMA}.{t} r")).scalar() for t in PROCESSED_TABLES}
+
+
+def reprocess(session: Session, ranges: list[tuple[int, int]]) -> dict[str, list[dict[str, Any]]]:
+    """processed_state after emptying PROCESSED_TABLES and CALLing process_blocks over
+    `ranges` in order; rolled back, so the app's real state is left as it was."""
+    session.commit()
+    for t in PROCESSED_TABLES:
+        session.execute(text(f"DELETE FROM {SCHEMA}.{t}"))
+    for first, last in ranges:
+        session.execute(text(f"CALL {SCHEMA}.process_blocks(ROW(:f, :l)::hive.blocks_range)"),
+                        {"f": first, "l": last})
+    state = processed_state(session)
+    session.rollback()
+    return state
+
+
 def lite_account_exists(session, name: str) -> bool:
     return session.execute(
         text("SELECT 1 FROM lite_account.lite_accounts WHERE name = :n"), {"n": name}
@@ -289,6 +329,7 @@ def test_lite_account_authority(haf_node) -> None:
     haf_node.run(wait_for_live=True)
     session = haf_node.session
     install_apps(haf_node)
+    assert sorted(context_stages(session)) == ["MASSIVE_PROCESSING", "live"]
 
     wallet = tt.Wallet(attach_to=init_node)
     relay = "initminer"
@@ -647,6 +688,62 @@ def test_lite_account_authority(haf_node) -> None:
     assert resolve(session, "did:lite:soloacct", "owner", [solo_owner.public_key], head5) is True
 
 
+def test_range_matches_block_by_block(haf_node: HafNode) -> None:
+    """process_blocks over multi-block ranges (massive sync) ends where block-by-block
+    processing (live sync) does, including a duplicate tx whose expiration falls inside
+    the range that carries it."""
+    init_node = tt.InitNode()
+    apply_block_log_type_to_monolithic_workaround(init_node)
+    init_node.run()
+    connect_nodes(init_node, haf_node)
+    haf_node.run(wait_for_live=True)
+    session = haf_node.session
+    install_apps(haf_node)
+
+    wallet = tt.Wallet(attach_to=init_node)
+    owner = tt.Account("range", secret="owner")
+    post = tt.Account("range", secret="posting")
+
+    def broadcast(tx: dict[str, object]) -> None:
+        op = CustomJsonOperation(required_auths=[], required_posting_auths=["initminer"],
+                                 id_=APP, json_=json.dumps(tx))
+        wallet.send([op], broadcast=True, blocking=True)
+
+    # a tx that expires ~30 s (10 blocks) ahead, and the same tx (same digest) again a
+    # block later, before it expires: a duplicate, whatever range the two fall into
+    short_lived = register_tx("shortlived", authority([owner.public_key]), authority([post.public_key]),
+                              iso_seconds(head_block_time(init_node) + timedelta(seconds=30)))
+    broadcast(short_lived)
+    broadcast(short_lived)
+    broadcast(register_tx("rangeacct", authority([owner.public_key]), authority([post.public_key]),
+                          future_iso(init_node)))
+    broadcast(register_tx("BadName!", authority([owner.public_key]), authority([post.public_key]),
+                          future_iso(init_node)))
+    init_node.wait_number_of_blocks(12)
+    # past its expiration the same tx is refused as expired
+    broadcast(short_lived)
+    broadcast(register_tx("lateacct", authority([owner.public_key]), authority([post.public_key]),
+                          future_iso(init_node)))
+    init_node.wait_number_of_blocks(3)
+    head = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head)
+    drive_to_head(haf_node, head)
+    assert block_time(session, head) > datetime.fromisoformat(short_lived["expiration"])
+
+    driven = processed_state(session)
+    statuses = [r["status"] for r in driven["l2_receipts"]]
+    assert sorted(statuses) == sorted(["applied", "duplicate", "applied", "rejected", "expired", "applied"]), statuses
+
+    first_block = min(r["block_num"] for r in driven["l2_receipts"])
+    assert [r["block_num"] > first_block for r in driven["l2_receipts"] if r["status"] == "duplicate"] == [True]
+    by_block = reprocess(session, [(b, b) for b in range(1, head + 1)])
+    # the second range starts after the tx and ends past its expiration, with the
+    # duplicate inside it
+    by_range = reprocess(session, [(1, first_block), (first_block + 1, head)])
+    assert by_block == driven
+    assert by_range == by_block
+
+
 def test_upgrade_from_91ef0ffc(haf_node) -> None:
     """Re-running the installer over the pre-expires/meta schema upgrades it in place."""
     init_node = tt.InitNode()
@@ -661,6 +758,7 @@ def test_upgrade_from_91ef0ffc(haf_node) -> None:
     assert columns(session, "lite_authority_key") == \
         ["name", "role", "member_type", "public_key", "weight", "valid_from", "valid_to"]
     assert columns(session, "lite_accounts") == ["name", "created_block"]
+    assert context_stages(session) == []
     session.commit()
 
     wallet = tt.Wallet(attach_to=init_node)
@@ -715,6 +813,7 @@ def test_upgrade_from_91ef0ffc(haf_node) -> None:
     install_app(url)
     assert columns(session, "lite_authority_key")[-2:] == ["expires", "meta"]
     assert columns(session, "lite_accounts") == ["name", "created_block", "linked_account", "linked_block"]
+    assert sorted(context_stages(session)) == ["MASSIVE_PROCESSING", "live"]
     # the upgraded schema is a fresh install's: the old two-argument l2_apply is gone
     assert session.execute(text(
         "SELECT to_regprocedure('lite_account.l2_apply(jsonb, integer)') IS NULL")).scalar() is True
