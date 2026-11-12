@@ -26,7 +26,7 @@ the exit code is the verdict.
 | Step | What |
 |---|---|
 | `static` | `shellcheck` on every `*.sh` (CI's `lint_bash_scripts`, but failing on findings); `sqlfluff lint` over `db/` and `tests/`, report-only as CI's `lint_sql_scripts` is (a skipped case names the count, `sql-lint.json` has the findings) |
-| `install` | the l2_framework baked into the image (`/l2_framework/scripts/install_app.sh`), then `scripts/install_app.sh`, into the image's HAF database; then the app once more: a reinstall (what a haf_api_node `up` does) must find the context and skip |
+| `install` | the l2_framework baked into the image (`/l2_framework/scripts/install_app.sh`), then `scripts/install_app.sh`, into the image's HAF database; then the app once more: a reinstall (what a haf_api_node `up` does) must find the context and skip; and `tests/scripts/process_blocks_stop_test.sh` (`scripts/process_blocks.sh` stops within 10 s with exit 0 on SIGTERM and leaves no `lite_account_processing` session; a psql failure still exits non-zero) |
 | `e2e` | `tests/integration/test_lite_account.py` under HAF's test-tools harness, as `scripts/run_e2e_test.sh` runs it in CI (it spins its own hived testnet and database, installs the framework and the app) → `e2e.xml` |
 
 | Slot | Steps | Time |

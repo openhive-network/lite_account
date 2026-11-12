@@ -392,7 +392,7 @@ def test_lite_account_authority(haf_node) -> None:
                           posting=authority([solo_post.public_key]), expiration=exp))
 
     # an EXISTING lite name (soloacct, registered above) from a different key pair ->
-    # rejected by the lite_accounts primary key; the original keys must stay in place
+    # rejected as name taken; the original keys must stay in place
     broadcast(register_tx("soloacct",
                           owner=authority([squat_owner.public_key]),
                           posting=authority([squat_post.public_key]), expiration=exp))
@@ -428,8 +428,8 @@ def test_lite_account_authority(haf_node) -> None:
     errors = [r[1] for r in receipts if r[0] == "rejected"]
     assert sum("invalid name" in e for e in errors) == len(bad_names), errors
     assert sum("is an existing Hive account" in e for e in errors) == 2, errors
-    assert sum('duplicate key value violates unique constraint "pk_lite_accounts"' in e
-               for e in errors) == 1, errors
+    assert sum("name taken: soloacct is already a lite account" in e for e in errors) == 1, errors
+    assert not any("pk_lite_accounts" in e for e in errors), errors
 
     assert lite_account_exists(session, "soloacct")
     assert lite_account_exists(session, "msacct")

@@ -665,7 +665,10 @@ BEGIN
       RAISE EXCEPTION 'lite_account: name % is an existing Hive account', __name;
     END IF;
     -- uniqueness in the global lite namespace
-    INSERT INTO lite_accounts(name, created_block) VALUES (__name, _block_num);  -- PK conflict => name_taken
+    IF EXISTS (SELECT 1 FROM lite_accounts WHERE name = __name) THEN
+      RAISE EXCEPTION 'lite_account: name taken: % is already a lite account', __name;
+    END IF;
+    INSERT INTO lite_accounts(name, created_block) VALUES (__name, _block_num);
     -- the two roles (spec §A.3): a precious owner + a routine posting
     PERFORM store_authority(__name, 'owner',   _op->'args'->'owner',   _block_num);
     PERFORM store_authority(__name, 'posting', _op->'args'->'posting', _block_num);

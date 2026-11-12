@@ -16,6 +16,8 @@ set -o pipefail
 
 SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
 SRCPATH="${SCRIPTPATH}/.."
+# shellcheck source=scripts/stop_forwarding.sh
+. "$SCRIPTPATH/stop_forwarding.sh"
 
 print_help () {
     echo "Usage: $0 [OPTION[=VALUE]]..."
@@ -58,10 +60,10 @@ POSTGRES_ACCESS=${POSTGRES_URL:-"postgresql://$POSTGRES_USER@$POSTGRES_HOST:$POS
 
 echo "Installing lite_account into schema/context '${SCHEMA}' (custom_json id '${APP_ID:-$SCHEMA}')..."
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET SEARCH_PATH TO ${SCHEMA};" \
   -f "$SRCPATH/db/lite_account.sql"
 
