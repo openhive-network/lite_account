@@ -10,7 +10,8 @@
 #              report-only as CI's lint_sql_scripts is (a skipped case naming the count)
 #   - install  the l2_framework baked into the image, then scripts/install_app.sh, into
 #              the image's HAF database; then the app once more: the second run must
-#              find the context and skip, not fail
+#              find the context and skip, not fail; and tests/scripts/process_blocks_stop_test.sh
+#              (SIGTERM stops the processor)
 #   - e2e      tests/integration/test_lite_account.py under HAF's test-tools harness, as
 #              CI's test_e2e runs it (scripts/run_e2e_test.sh): e2e.xml
 #

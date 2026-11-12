@@ -19,6 +19,7 @@ cases="$out/cases.tsv"
 export PATH="$HOME/.local/bin:$PATH"
 harness=/haf_src/tests/integration/haf-local-tools
 db_url="postgresql://haf_admin@127.0.0.1:5432/haf_block_log"
+admin="${db_url%/*}/postgres"
 status=0
 
 run() {  # name command...
@@ -34,21 +35,34 @@ run() {  # name command...
     fi
 }
 
-step_install() {
-    # Into a scratch copy: haf_block_log is the template the e2e harness clones each
-    # test's database from, so installing there would hand the e2e an installed app.
-    local db=install_check admin="${db_url%/*}/postgres" url="${db_url%/*}/install_check"
+# Installs the framework and the app into a fresh scratch database $1. A scratch copy:
+# haf_block_log is the template the e2e harness clones each test's database from, so
+# installing there would hand the e2e an installed app.
+install_scratch() {
+    local db="$1" url="${db_url%/*}/$1"
     psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE IF EXISTS $db" \
         -c "CREATE DATABASE $db TEMPLATE haf_block_log" || return 1
     # The framework first (the app's install needs schema l2), as the e2e does.
     /l2_framework/scripts/install_app.sh "--postgres-url=$url" || return 1
-    scripts/install_app.sh "--postgres-url=$url" || return 1
+    scripts/install_app.sh "--postgres-url=$url"
+}
+
+step_install() {
+    local db=install_check url="${db_url%/*}/install_check"
+    install_scratch "$db" || return 1
     # Reinstall over an installed framework (what a haf_api_node `up` does): it must
     # notice the context and skip, not fail.
     scripts/install_app.sh "--postgres-url=$url" > "$out/install-again.log" 2>&1 || {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE $db"
+}
+
+step_process_blocks_stop() {
+    local db=stop_check
+    install_scratch "$db" || return 1
+    tests/scripts/process_blocks_stop_test.sh "${db_url%/*}/$db" || return 1
     psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE $db"
 }
 
@@ -70,7 +84,7 @@ step_e2e() {
 
 for s in ${L2_CHECK_STEPS:?L2_CHECK_STEPS must list the steps}; do
     case "$s" in
-        install) run install step_install ;;
+        install) run install step_install; run process-blocks-stop step_process_blocks_stop ;;
         e2e) run e2e step_e2e ;;
         *) echo "unknown step: $s" >&2; status=1 ;;
     esac

@@ -1,0 +1,51 @@
+# shellcheck shell=bash
+# Sourced by the long-running scripts (process_blocks.sh, install_app.sh) so that a
+# SIGTERM/SIGINT stops them promptly. In a container these scripts run as PID 1,
+# where bash has no default SIGTERM disposition, and a foreground psql would neither
+# see the signal nor let a trap run until it exited on its own.
+#
+#   run_stoppable psql ...
+#
+# runs the command in the background and waits for it. On SIGTERM/SIGINT the command
+# gets SIGINT (psql cancels its running statement, so its transaction rolls back, and
+# with ON_ERROR_STOP=on exits), then SIGTERM if it is still running after
+# STOP_GRACE_SECONDS; once it has exited the script exits 0, as the stop was requested.
+# Otherwise run_stoppable returns the command's own exit status, so a failure still
+# fails the script.
+
+STOP_GRACE_SECONDS=${STOP_GRACE_SECONDS:-5}
+_stop_requested=0
+_stoppable_pid=
+_stop_watchdog_pid=
+
+_request_stop() {
+    _stop_requested=1
+    [ -n "$_stoppable_pid" ] || return 0
+    echo "Stop requested; cancelling the running statement..." >&2
+    kill -INT "$_stoppable_pid" 2>/dev/null || true
+    # psql only reacts to SIGINT while a statement runs (not while it connects).
+    ( sleep "$STOP_GRACE_SECONDS"; kill -TERM "$_stoppable_pid" 2>/dev/null ) &
+    _stop_watchdog_pid=$!
+}
+
+trap _request_stop TERM INT
+
+run_stoppable() {
+    [ "$_stop_requested" -eq 0 ] || exit 0
+    "$@" &
+    _stoppable_pid=$!
+    local rc=0
+    # A trapped signal interrupts `wait` (status >128) while the command still runs:
+    # wait again until it has exited, so it is never left behind as an orphan.
+    wait "$_stoppable_pid" || rc=$?
+    while [ "$_stop_requested" -eq 1 ] && kill -0 "$_stoppable_pid" 2>/dev/null; do
+        wait "$_stoppable_pid" || true
+    done
+    _stoppable_pid=
+    if [ "$_stop_requested" -eq 1 ]; then
+        [ -z "$_stop_watchdog_pid" ] || kill "$_stop_watchdog_pid" 2>/dev/null || true
+        echo "Stopped on request." >&2
+        exit 0
+    fi
+    return "$rc"
+}

@@ -3,6 +3,10 @@
 set -e
 set -o pipefail
 
+SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
+# shellcheck source=scripts/stop_forwarding.sh
+. "$SCRIPTPATH/stop_forwarding.sh"
+
 print_help () {
     echo "Usage: $0 [OPTION[=VALUE]]..."
     echo "  --host=VALUE          PostgreSQL host (default: haf)"
@@ -40,7 +44,7 @@ echo "Starting lite_account processing (stop-at=${BLOCK_LIMIT})..."
 # Record startup time so a container healthcheck can confirm the processor started.
 date -uIseconds > /tmp/lite_account_startup_time.txt
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "\timing" \
   -c "SET SEARCH_PATH TO ${SCHEMA}, hive, hafd, public;" \
   -c "CALL main('${SCHEMA}'::hive.context_name, ${BLOCK_LIMIT});"
