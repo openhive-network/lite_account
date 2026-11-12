@@ -16,6 +16,8 @@ set -o pipefail
 
 SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
 SRCPATH="${SCRIPTPATH}/.."
+# A stopped install is an incomplete one: fail, so nothing gated on it starts.
+STOP_FAILS=1
 # shellcheck source=scripts/stop_forwarding.sh
 . "$SCRIPTPATH/stop_forwarding.sh"
 
@@ -63,7 +65,9 @@ echo "Installing lite_account into schema/context '${SCHEMA}' (custom_json id '$
 run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
-run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+# One transaction (-1): a stop or failure part-way leaves no context behind, so the next
+# run installs from scratch instead of finding the context and skipping its creation.
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on -1 \
   -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET SEARCH_PATH TO ${SCHEMA};" \
   -f "$SRCPATH/db/lite_account.sql"
 

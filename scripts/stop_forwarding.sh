@@ -10,16 +10,21 @@
 # gets SIGINT (psql cancels its running statement, so its transaction rolls back, and
 # with ON_ERROR_STOP=on exits), then SIGTERM if it is still running after
 # STOP_GRACE_SECONDS; once it has exited the script exits 0, as the stop was requested.
-# Otherwise run_stoppable returns the command's own exit status, so a failure still
-# fails the script.
+# A script whose stopped run is incomplete (an install) sets STOP_FAILS=1 to exit
+# 128 + the signal number instead (143 for SIGTERM, 130 for SIGINT). Otherwise
+# run_stoppable returns the command's own exit status, so a failure still fails the
+# script.
 
 STOP_GRACE_SECONDS=${STOP_GRACE_SECONDS:-5}
+STOP_FAILS=${STOP_FAILS:-0}
 _stop_requested=0
+_stop_status=0
 _stoppable_pid=
 _stop_watchdog_pid=
 
-_request_stop() {
+_request_stop() {  # exit status of a failing stop (128 + signal number)
     _stop_requested=1
+    _stop_status=$1
     [ -n "$_stoppable_pid" ] || return 0
     echo "Stop requested; cancelling the running statement..." >&2
     kill -INT "$_stoppable_pid" 2>/dev/null || true
@@ -28,10 +33,17 @@ _request_stop() {
     _stop_watchdog_pid=$!
 }
 
-trap _request_stop TERM INT
+trap '_request_stop 143' TERM
+trap '_request_stop 130' INT
+
+_exit_stopped() {
+    echo "Stopped on request." >&2
+    if [ "$STOP_FAILS" -eq 1 ]; then exit "$_stop_status"; fi
+    exit 0
+}
 
 run_stoppable() {
-    [ "$_stop_requested" -eq 0 ] || exit 0
+    [ "$_stop_requested" -eq 0 ] || _exit_stopped
     "$@" &
     _stoppable_pid=$!
     local rc=0
@@ -44,8 +56,7 @@ run_stoppable() {
     _stoppable_pid=
     if [ "$_stop_requested" -eq 1 ]; then
         [ -z "$_stop_watchdog_pid" ] || kill "$_stop_watchdog_pid" 2>/dev/null || true
-        echo "Stopped on request." >&2
-        exit 0
+        _exit_stopped
     fi
     return "$rc"
 }

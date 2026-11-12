@@ -46,6 +46,11 @@ blocks are unrewound, so the installer first detaches the context. That rewinds 
 context to its last irreversible block, and the app re-attaches it and reprocesses those
 blocks on its next run. Re-running the installer on a current schema changes nothing.
 
+The installer runs `db/lite_account.sql` in one transaction. An install stopped part-way
+(SIGTERM/SIGINT) or failing leaves no context behind and exits non-zero (143 on SIGTERM,
+130 on SIGINT), so a dependent service gated on its success does not start, and the next
+run installs from scratch.
+
 A context installed before it had synchronization stages (`hafd.contexts.stages` empty)
 is handed one block per iteration, so a sync from far behind head crawls. HAF has no API
 to change a context's stages, so the installer sets them directly (the same
