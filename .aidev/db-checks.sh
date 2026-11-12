@@ -39,12 +39,17 @@ run() {  # name command...
 # haf_block_log is the template the e2e harness clones each test's database from, so
 # installing there would hand the e2e an installed app.
 install_scratch() {
+    install_framework_scratch "$1" || return 1
+    scripts/install_app.sh "--postgres-url=${db_url%/*}/$1"
+}
+
+# A fresh scratch database $1 with only the framework (the app's install needs schema
+# l2), installed as the e2e does.
+install_framework_scratch() {
     local db="$1" url="${db_url%/*}/$1"
     psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE IF EXISTS $db" \
         -c "CREATE DATABASE $db TEMPLATE haf_block_log" || return 1
-    # The framework first (the app's install needs schema l2), as the e2e does.
-    /l2_framework/scripts/install_app.sh "--postgres-url=$url" || return 1
-    scripts/install_app.sh "--postgres-url=$url"
+    /l2_framework/scripts/install_app.sh "--postgres-url=$url"
 }
 
 step_install() {
@@ -56,6 +61,16 @@ step_install() {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE $db"
+}
+
+# An install stopped after creating the context fails and leaves nothing; the re-run
+# installs completely, and processing then runs (and stops) on it.
+step_install_stop() {
+    local db=install_stop_check url="${db_url%/*}/install_stop_check"
+    install_framework_scratch "$db" || return 1
+    tests/scripts/install_stop_test.sh "$url" || return 1
+    tests/scripts/process_blocks_stop_test.sh "$url" || return 1
     psql "$admin" -v ON_ERROR_STOP=on -c "DROP DATABASE $db"
 }
 
@@ -84,7 +99,8 @@ step_e2e() {
 
 for s in ${L2_CHECK_STEPS:?L2_CHECK_STEPS must list the steps}; do
     case "$s" in
-        install) run install step_install; run process-blocks-stop step_process_blocks_stop ;;
+        install) run install step_install; run process-blocks-stop step_process_blocks_stop
+                 run install-stop step_install_stop ;;
         e2e) run e2e step_e2e ;;
         *) echo "unknown step: $s" >&2; status=1 ;;
     esac
