@@ -30,6 +30,11 @@
 -- The schema, the HAF context, the custom_json id, and the in-body `app` field are
 -- all `lite_account` (the generic driver requires them equal). The DID *method* is
 -- the separate, shorter `lite` (did:lite:<name>); the resolver is registered under it.
+--
+-- scripts/install_app.sh runs this file in ONE transaction (psql -1), so an interrupted
+-- install leaves no context behind and the next run starts over: nothing here may be a
+-- statement that refuses a transaction block (CREATE INDEX CONCURRENTLY, VACUUM, a CALL
+-- of a procedure that COMMITs, ...).
 
 -- ---------------------------------------------------------------------------
 -- Context + tables
@@ -59,7 +64,7 @@ BEGIN
   __is_forking := COALESCE(current_setting('custom.is_forking', true), 'true')::BOOLEAN;
 
   IF hive.app_context_exists(__schema) THEN
-    RAISE NOTICE 'Context % already exists; skipping install.', __schema;
+    RAISE NOTICE 'Context % already exists; skipping its creation.', __schema;
     RETURN;
   END IF;
 
