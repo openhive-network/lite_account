@@ -7,6 +7,16 @@ SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
 # shellcheck source=scripts/stop_forwarding.sh
 . "$SCRIPTPATH/stop_forwarding.sh"
 
+# LOG_FILE (set by haf_api_node) keeps a copy of the output in the datadir. tee -i
+# leaves signals to the stop forwarding above; an unwritable LOG_FILE fails only tee,
+# and the output still reaches stdout. On exit, wait for tee to drain the pipe so the
+# last lines are not lost when the container (this script is its PID 1) ends.
+if [ -n "${LOG_FILE:-}" ]; then
+    exec > >(tee -a -i "$LOG_FILE") 2>&1
+    _log_tee_pid=$!
+    trap 'exec >&- 2>&-; wait "$_log_tee_pid" 2>/dev/null || true' EXIT
+fi
+
 print_help () {
     echo "Usage: $0 [OPTION[=VALUE]]..."
     echo "  --host=VALUE          PostgreSQL host (default: haf)"
