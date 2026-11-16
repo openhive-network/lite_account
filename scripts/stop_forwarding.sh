@@ -29,7 +29,9 @@ _request_stop() {  # exit status of a failing stop (128 + signal number)
     echo "Stop requested; cancelling the running statement..." >&2
     kill -INT "$_stoppable_pid" 2>/dev/null || true
     # psql only reacts to SIGINT while a statement runs (not while it connects).
-    ( sleep "$STOP_GRACE_SECONDS"; kill -TERM "$_stoppable_pid" 2>/dev/null ) &
+    # Detached from the script's output, so a leftover sleep does not hold open a
+    # pipe the script's output goes through (process_blocks.sh's LOG_FILE tee).
+    ( sleep "$STOP_GRACE_SECONDS"; kill -TERM "$_stoppable_pid" 2>/dev/null ) > /dev/null 2>&1 &
     _stop_watchdog_pid=$!
 }
 
