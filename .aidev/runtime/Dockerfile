@@ -13,13 +13,13 @@
 # uid AIDEV runs the container as) — and the l2_framework checkout the e2e installs first
 # (CI's L2_FRAMEWORK_PROJECT/_COMMIT clone), pinned here by commit.
 #
-# Base: hive/haf/testnet:ec8b7b47 (kept as v-l2-ec8b7b47) = HAF develop ec8b7b47
-# (delegate_rc as its own operation, PostgreSQL 18.7; the L2 digest/pubkey C functions). Re-pin HAF's two
+# Base: hive/haf/testnet:342a9ff2 (kept as v-l2-342a9ff2) = HAF develop 342a9ff2
+# (hive develop 5bd32b23, PostgreSQL 18.7; the L2 digest/pubkey C functions). Re-pin HAF's two
 # ARGs together; L2_FRAMEWORK_COMMIT follows hive/l2_framework master. Build
 # with .aidev/runtime/build.sh.
-FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:878705d172864511fcb4eaa1e6a7b51e8723e62fd49dfd515e1a757568fff371
+FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:d6714e7af5f1890b843f89848339feba8f80e23cbdd33b72942346ecaabc6c36
 
-ARG HAF_COMMIT=ec8b7b4798c8ce417b99f14d704d5cf3922102cb
+ARG HAF_COMMIT=342a9ff2390a3a92f4478725b2371ab1e714959e
 ARG L2_FRAMEWORK_COMMIT=52b71823aecb3b9e087d4e8087b58bea3d25b7d4
 ARG POETRY_VERSION=2.1.3
 ARG SQLFLUFF_VERSION=4.4.0
