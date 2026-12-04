@@ -82,3 +82,29 @@ verification:
 
 # Capability grants for target-side code. Empty until this project needs one.
 capabilities: []
+
+# The app image AIDEV publishes on every promote to branches.integration
+# (docs/architecture/project-profile.md, `publish:`), into the repository CI's
+# scripts/build_images.sh pushes (${CI_REGISTRY_IMAGE}/lite-account) and
+# haf_api_node's LITE_ACCOUNT_IMAGE reads. Built as CI builds it: the root
+# Dockerfile, the repo as context, the last stage, no build args. `inputs` are
+# the Dockerfile's COPY sources, so a promote touching none of them re-tags the
+# previous digest instead of building. CI keeps moving `latest` and version tags;
+# the project has no stable branch, so no stable channel.
+publish:
+  images:
+    - name: lite-account
+      repository: registry.gitlab.syncad.com/hive/lite_account/lite-account
+      dockerfile: Dockerfile
+      context: .
+      target: full
+      inputs:
+        - Dockerfile
+        - scripts/install_app.sh
+        - scripts/process_blocks.sh
+        - scripts/stop_forwarding.sh
+        - db
+        - docker/scripts/docker-entrypoint.sh
+  channels:
+    integration: integration
+  credentials: hive-registry
