@@ -25,10 +25,14 @@ Scenarios:
                      owner, meta shape/size refused, renewal by restatement, a posting
                      key removing only itself (anything else posting-signed is
                      auth_failed), and authority_view's history.
-  link             : a posting-signed `link` binds soloacct to the L1 account l1deleg once
-                     (linked_account() reads it, the lite posting key still resolves); a
-                     re-link, a target that is no L1 account, and an owner-signed link
-                     are refused.
+  link             : an owner-signed `link` naming l1deleg's keys binds soloacct to that
+                     L1 account once (linked_account() reads it, the lite keys still
+                     resolve); a posting-signed link is auth_failed; a re-link, a target
+                     that is no L1 account, keys that do not exactly hold the target
+                     (another key, a second owner key, an owner account member), missing
+                     or malformed keys are refused; a link with the old keys of an
+                     account whose owner key rotated applies before the rotation block
+                     and is refused from it on.
   sync stages      : a fresh install's context has the MASSIVE_PROCESSING + live stages,
                      and an upgrade gives them to a context created without.
   range == blocks  : (test_range_matches_block_by_block) process_blocks over multi-block
@@ -169,8 +173,15 @@ def update_authority_op(name: str, role: str, auth: dict) -> dict:
     return {"method": "update_authority", "args": {"name": name, "role": role, "authority": auth}}
 
 
-def link_op(name: str, account: str) -> dict[str, object]:
-    return {"method": "link", "args": {"name": name, "account": account}}
+def link_keys(owner: str, active: str, posting: str, memo: str) -> dict[str, str]:
+    return {"owner": owner, "active": active, "posting": posting, "memo": memo}
+
+
+def link_op(name: str, account: str, keys: dict[str, str] | None) -> dict[str, object]:
+    args: dict[str, object] = {"name": name, "account": account}
+    if keys is not None:
+        args["keys"] = keys
+    return {"method": "link", "args": args}
 
 
 def create_key_type_op(role: str, editor_roles: list[str]) -> dict:
@@ -652,19 +663,53 @@ def test_lite_account_authority(haf_node) -> None:
     assert a_rotated[0]["effective_until"] == block_time(session, renewed_at)
 
     # ----------------------------------------------------------------------- #
-    # link: a lite account names the L1 account it graduated to, once, posting-signed.
-    # soloacct's posting key is solo_post2 since the rotation; dotted.acct's is solo_post.
+    # link: a lite account names the L1 account it graduated to, once, owner-signed, and
+    # only an account held by the keys the signed op names (owner/active/posting single-key
+    # authorities and the memo key, at the link's block).
     # ----------------------------------------------------------------------- #
-    def link(name: str, account: str, signing_keys: list[str]) -> None:
-        broadcast(signed_tx(session, sign, [link_op(name, account)],
+    l1rot_k1, l1rot_k2 = tt.Account("l1rot", secret="k1"), tt.Account("l1rot", secret="k2")
+    l1multi = tt.Account("l1multi", secret="k")
+    rot_owner, rot_post = tt.Account("rot", secret="owner"), tt.Account("rot", secret="posting")
+    for acct in (l1rot_k1, l1multi, rot_owner):
+        wallet.api.import_key(acct.private_key)
+    wallet.api.create_account_with_keys("initminer", "l1rot", "{}", l1rot_k1.public_key, l1rot_k1.public_key,
+                                        l1rot_k1.public_key, l1rot_k1.public_key)
+    for name in ("l1multikey", "l1multiacct"):
+        wallet.api.create_account_with_keys("initminer", name, "{}", l1multi.public_key, l1multi.public_key,
+                                            l1multi.public_key, l1multi.public_key)
+    # owner keeps threshold 1 but gains a second key member / an account member
+    wallet.api.update_account_auth_key("l1multikey", "owner", stranger.public_key, 1)
+    wallet.api.update_account_auth_account("l1multiacct", "owner", "initminer", 1)
+    for name in ("rotbefore", "rotafter"):
+        broadcast(register_tx(name, owner=authority([rot_owner.public_key]),
+                              posting=authority([rot_post.public_key]), expiration=future_iso(init_node)))
+
+    def link(name: str, account: str, keys: dict[str, str] | None, signing_keys: list[str]) -> None:
+        broadcast(signed_tx(session, sign, [link_op(name, account, keys)],
                             future_iso(init_node, next(exp_minutes)), signing_keys))
 
+    l1deleg_keys = link_keys(l1deleg_owner.public_key, l1deleg_owner.public_key, l1deleg.public_key,
+                             l1deleg_owner.public_key)
+    l1multi_keys = link_keys(*[l1multi.public_key] * 4)
+    l1rot_keys = link_keys(*[l1rot_k1.public_key] * 4)
     assert linked_account(session, "soloacct") == []
-    link("soloacct", "l1deleg", [solo_post2.public_key])      # applied
-    link("soloacct", "initminer", [solo_post2.public_key])    # re-link -> rejected
-    link("devacct", "nosuchacct", [dev_a.public_key])         # no such L1 account -> rejected
-    link("devacct", "msacct", [dev_a.public_key])             # a lite name, not L1 -> rejected
-    link("dotted.acct", "l1deleg", [solo_owner.public_key])   # owner, not posting -> auth_failed
+    link("soloacct", "l1deleg", l1deleg_keys, [solo_post2.public_key])     # posting, not owner -> auth_failed
+    link("soloacct", "l1deleg", l1deleg_keys, [solo_owner.public_key])     # applied
+    link("soloacct", "initminer", l1deleg_keys, [solo_owner.public_key])   # re-link -> rejected
+    link("devacct", "nosuchacct", l1deleg_keys, [dev_root.public_key])     # no such L1 account -> rejected
+    link("devacct", "msacct", l1deleg_keys, [dev_root.public_key])         # a lite name, not L1 -> rejected
+    link("devacct", "l1deleg", {**l1deleg_keys, "owner": stranger.public_key}, [dev_root.public_key])
+    link("devacct", "l1multikey", l1multi_keys, [dev_root.public_key])     # second owner key -> rejected
+    link("devacct", "l1multiacct", l1multi_keys, [dev_root.public_key])    # owner account member -> rejected
+    link("devacct", "l1deleg", None, [dev_root.public_key])                # no keys -> rejected
+    link("devacct", "l1deleg", {k: v for k, v in l1deleg_keys.items() if k != "memo"}, [dev_root.public_key])
+    link("devacct", "l1deleg", {**l1deleg_keys, "owner": "STMnotakey"}, [dev_root.public_key])
+    link("rotbefore", "l1rot", l1rot_keys, [rot_owner.public_key])         # applied
+    # l1rot's owner key changes; the old keys no longer hold it, the new ones do
+    wallet.api.update_account("l1rot", "{}", l1rot_k2.public_key, l1rot_k1.public_key,
+                              l1rot_k1.public_key, l1rot_k1.public_key)
+    link("rotafter", "l1rot", l1rot_keys, [rot_owner.public_key])          # rejected
+    link("rotafter", "l1rot", {**l1rot_keys, "owner": l1rot_k2.public_key}, [rot_owner.public_key])  # applied
 
     init_node.wait_number_of_blocks(3)
     head5 = init_node.get_last_block_number()
@@ -672,21 +717,37 @@ def test_lite_account_authority(haf_node) -> None:
     drive_to_head(haf_node, head5)
 
     phase5 = receipts_after(session, head4)
-    assert [r[1] for r in phase5] == ["applied", "rejected", "rejected", "rejected", "auth_failed"], phase5
-    linked_at = phase5[0][0]
-    assert "soloacct is already linked to l1deleg" in phase5[1][2], phase5
-    assert "link target nosuchacct is not a Hive account" in phase5[2][2], phase5
-    assert "link target msacct is not a Hive account" in phase5[3][2], phase5
+    assert [r[1] for r in phase5] == ["applied", "applied"] + ["auth_failed", "applied"] + ["rejected"] * 9 \
+        + ["applied", "rejected", "applied"], phase5
+    links = phase5[2:]
+    linked_at = links[1][0]
+    assert "soloacct is already linked to l1deleg" in links[2][2], links
+    assert "link target nosuchacct is not a Hive account" in links[3][2], links
+    assert "link target msacct is not a Hive account" in links[4][2], links
+    assert "link target l1deleg is not held by the signed keys" in links[5][2], links
+    assert "link target l1multikey is not held by the signed keys" in links[6][2], links
+    assert "link target l1multiacct is not held by the signed keys" in links[7][2], links
+    assert "link requires keys" in links[8][2], links
+    assert "link requires keys.memo" in links[9][2], links
+    assert "link target l1rot is not held by the signed keys" in links[12][2], links
+
+    # the rotation boundary: applied before the new owner key's block, rejected from it on
+    rotated_at = session.execute(text(
+        "SELECT k.valid_from FROM l2.authority_key k JOIN hive.accounts_view a ON a.id = k.account_id"
+        " WHERE a.name = 'l1rot' AND k.role = 'owner' AND k.public_key = hive.l2_pubkey_to_bytea(:k)"),
+        {"k": l1rot_k2.public_key}).scalar()
+    assert links[11][0] < rotated_at <= links[12][0], (links, rotated_at)
 
     # the first binding stands; the refused links bound nothing
     assert linked_account(session, "soloacct") == [("l1deleg", linked_at)]
+    assert linked_account(session, "rotbefore") == [("l1rot", links[11][0])]
+    assert linked_account(session, "rotafter") == [("l1rot", links[13][0])]
     assert linked_account(session, "devacct") == []
     assert linked_account(session, "dotted.acct") == []
     assert linked_account(session, "nope") == []
     # the lite identity stays valid after the link
     assert resolve(session, "did:lite:soloacct", "posting", [solo_post2.public_key], head5) is True
     assert resolve(session, "did:lite:soloacct", "owner", [solo_owner.public_key], head5) is True
-
 
 def test_range_matches_block_by_block(haf_node: HafNode) -> None:
     """process_blocks over multi-block ranges (massive sync) ends where block-by-block
