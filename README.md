@@ -132,17 +132,34 @@ at the time of the app's last processed block).
 When a lite account graduates to an L1 account, `link` records which L1 account it became:
 
 ```
-{ "method": "link", "args": { "name": "<lite name>", "account": "<L1 name>" } }
+{ "method": "link", "args": { "name": "<lite name>", "account": "<L1 name>",
+    "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" } } }
 ```
 
-- Authorized by the lite account's `posting` authority. Any other signer yields an
-  `auth_failed` receipt.
-- Applied only if the lite account exists and `account` is an existing L1 account as of
-  the op's block (the same fork-aware check as the register-name rule). Otherwise the
-  receipt is `rejected`.
+- Authorized by the lite account's `owner` authority: the binding is permanent, so a
+  posting (device) key cannot make it. Any other signer yields an `auth_failed` receipt.
+- `keys` names the L1 account's public keys inside the signed payload. All four are
+  required; a missing `keys` or role, or a malformed key, yields a `rejected` receipt.
+- Applied only if the lite account exists, `account` is an existing L1 account as of
+  the op's block (the same fork-aware check as the register-name rule), and the account
+  is held by exactly those keys at that block: its owner, active and posting authorities
+  are each `weight_threshold` 1 with the single key member `keys.<role>` of weight 1 and
+  no account member, and its memo key is `keys.memo`. The authorities are read from the
+  l2_framework's block-versioned mirror (`l2.authority_threshold` / `authority_key` /
+  `authority_account`, memo included), so a link before a key rotation and one after it
+  get different answers whatever the sync mode. Otherwise the receipt is `rejected`
+  (`link target <account> is not held by the signed keys` for a key mismatch), so a link
+  signed for one set of keys cannot bind an account a relay or gateway created with others.
 - One binding per lite account. A second `link` is `rejected`, and the first binding stands.
 - The lite identity stays valid. `did:lite:<name>` keeps resolving through its own keys,
   and `authority_view` is unchanged.
+
+**Upgrade precondition**: the owner + `keys` rule applies at every block. Earlier
+revisions applied a posting-signed `link` without `keys`, so a node re-indexing such a
+link under this revision would refuse it. Before upgrading a node, confirm that no link
+has been applied in the namespace it indexes:
+`SELECT count(*) FROM lite_account.lite_accounts WHERE linked_account IS NOT NULL` must
+return 0.
 
 **Read**: `lite_account.linked_account(name)` returns `(account, block_num)`, the linked L1
 account and the block of the link. It returns no row while the account is unlinked. The
