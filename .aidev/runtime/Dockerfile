@@ -8,18 +8,19 @@
 # On top of the base, what scripts/run_e2e_test.sh installs into the container at run
 # time (the suites run with --network none, so it has to be here): git, shellcheck,
 # sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14), rfc8785 + psycopg (tests/jcs), pipx + poetry and the
-# HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of the HAF commit
-# the base image was built from, installed as the image's `hived` user (uid 1000, the
+# HAF test-tools harness (haf_src/tests/integration/haf-local-tools) of HAF_COMMIT, installed as the image's `hived` user (uid 1000, the
 # uid AIDEV runs the container as) — and the l2_framework checkout the e2e installs first
 # (CI's L2_FRAMEWORK_PROJECT/_COMMIT clone), pinned here by commit.
 #
 # Base: hive/haf/testnet:c7f79db4 (kept by aidev as pin-v-l2-c7f79db4) = HAF develop c7f79db4
-# (hive develop 03e81875, PostgreSQL 18.7; the L2 digest/pubkey C functions). Re-pin HAF's two
-# ARGs together; L2_FRAMEWORK_COMMIT follows hive/l2_framework master. Build
-# with .aidev/runtime/build.sh.
+# (hive develop 03e81875, PostgreSQL 18.7; the L2 digest/pubkey C functions). HAF_COMMIT is
+# newer than the base: HAF develop b6540cd9, at or after haf#568/haf#587, whose harness
+# installs the wax-built hiveio-test-tools (hiveio_api) in place of hiveio-schemas. Moving
+# the FROM keeps HAF_COMMIT at or after the base's HAF commit. L2_FRAMEWORK_COMMIT follows
+# hive/l2_framework master. Build with .aidev/runtime/build.sh.
 FROM registry.gitlab.syncad.com/hive/haf/testnet:pin-v-l2-c7f79db4@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459
 
-ARG HAF_COMMIT=c7f79db49d7aca2337ad65d55211310fb5bc7a5d
+ARG HAF_COMMIT=b6540cd90b89017017ed3de711e8a9c8f928f4b8
 ARG L2_FRAMEWORK_COMMIT=52b71823aecb3b9e087d4e8087b58bea3d25b7d4
 ARG POETRY_VERSION=2.1.3
 ARG SQLFLUFF_VERSION=4.4.0
