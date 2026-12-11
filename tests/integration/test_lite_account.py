@@ -60,7 +60,7 @@ from pathlib import Path
 from typing import Any
 
 import test_tools as tt
-from schemas.operations.custom_json_operation import CustomJsonOperation
+from hiveio_api.operations import CustomJsonOperation
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 

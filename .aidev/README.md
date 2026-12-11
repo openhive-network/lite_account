@@ -47,8 +47,9 @@ Every suite runs in the digest-pinned
 `runtime/Dockerfile`, as `docker run --network none --user 1000:1000 -v <workspace>:/work`:
 the HAF **testnet** image (its PostgreSQL, hive_fork_manager with the L2 primitives,
 hived) with the entrypoint cleared, plus git, shellcheck, sqlfluff, rfc8785, psycopg,
-poetry, the HAF test-tools harness (a HAF checkout at the image's commit under
-`/haf_src`, its `tests/integration/haf-local-tools` env installed) and the l2_framework
+poetry, the HAF test-tools harness (a HAF checkout at the Dockerfile's `HAF_COMMIT` under
+`/haf_src`, its `tests/integration/haf-local-tools` env installed — the wax-built
+`hiveio-test-tools`, so the e2e builds operations from `hiveio_api`, not `schemas`) and the l2_framework
 this app installs on (`/l2_framework`, hive/l2_framework master at the Dockerfile's
 `L2_FRAMEWORK_COMMIT`) — everything
 `scripts/run_e2e_test.sh` installs into a CI container at run time, baked in because the
@@ -68,8 +69,9 @@ docker run --rm --network none --user 1000:1000 -v "$PWD:/work" -w /work \
 ### Re-pinning
 
 `runtime/Dockerfile` is the image's only input (`environment.inputs`): its `FROM` pins the
-HAF testnet image by digest, `HAF_COMMIT` the matching HAF source for the harness (move
-the two together), and `L2_FRAMEWORK_COMMIT` the l2_framework the suites install on (follow
+HAF testnet image by digest, `HAF_COMMIT` the HAF source for the harness (HAF develop
+b6540cd9, newer than the base image's c7f79db4: the harness needs haf#568/haf#587's
+`hiveio-test-tools`; keep it at or after the base's HAF commit when the `FROM` moves), and `L2_FRAMEWORK_COMMIT` the l2_framework the suites install on (follow
 hive/l2_framework master, as CI's `L2_FRAMEWORK_COMMIT` does). A Dockerfile change needs a rebuild and the new digest in
 `project.yaml`'s `environment.image` in the same commit (AIDEV refuses a commit that
 moves one without the other):
