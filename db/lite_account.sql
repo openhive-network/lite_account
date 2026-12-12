@@ -586,7 +586,8 @@ BEGIN
       FROM unnest(__editors) AS er;
 
   ELSIF _op->>'method' = 'link' THEN
-    RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'name'), 'posting'::TEXT, 0;
+    -- the binding is permanent, so it takes the precious credential, not a device key
+    RETURN QUERY SELECT 'did:lite:' || (_op->'args'->>'name'), 'owner'::TEXT, 0;
 
   ELSE
     RAISE EXCEPTION 'unknown lite_account method: %', _op->>'method';
@@ -626,6 +627,39 @@ AS $$
   )
 $$;
 
+-- Is role _role of L1 account _name, as of block _block_num, held by the key _key alone?
+-- Read from the framework's block-stamped authority mirror (the same rows
+-- l1_account_exists relies on). For owner/active/posting that is exactly the authority
+-- the graduation gateway creates: weight_threshold 1, one key member _key of weight 1, no
+-- account member. For memo (a single key, not a weighted authority) it is the one key
+-- member being _key; its mirrored weight/threshold carry no meaning and are not compared.
+CREATE OR REPLACE FUNCTION l1_role_held_by_key(_name TEXT, _role TEXT, _key BYTEA, _block_num INT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SET search_path TO lite_account, l2, hive, hafd, public
+AS $$
+  WITH acct AS (
+    SELECT id FROM accounts_view WHERE name = _name           -- context view (fork-aware)
+  ), keys AS (
+    SELECT k.public_key, k.weight
+    FROM l2.authority_key k JOIN acct ON k.account_id = acct.id
+    WHERE k.role::TEXT = _role
+      AND k.valid_from <= _block_num AND (k.valid_to IS NULL OR k.valid_to > _block_num)
+  )
+  SELECT (SELECT count(*) FROM keys) = 1
+     AND EXISTS (SELECT 1 FROM keys WHERE public_key = _key AND (_role = 'memo' OR weight = 1))
+     AND (_role = 'memo' OR (
+           EXISTS (SELECT 1
+                   FROM l2.authority_threshold t JOIN acct ON t.account_id = acct.id
+                   WHERE t.role::TEXT = _role AND t.weight_threshold = 1
+                     AND t.valid_from <= _block_num AND (t.valid_to IS NULL OR t.valid_to > _block_num))
+       AND NOT EXISTS (SELECT 1
+                       FROM l2.authority_account a JOIN acct ON a.account_id = acct.id
+                       WHERE a.role::TEXT = _role
+                         AND a.valid_from <= _block_num AND (a.valid_to IS NULL OR a.valid_to > _block_num))))
+$$;
+
 -- An l2_apply refusal whose error starts with this is an authorization refusal: the
 -- framework records every l2_apply raise as 'rejected', and process_blocks rewrites
 -- these receipts to 'auth_failed'. Nothing else raises a message with this prefix (other
@@ -654,6 +688,8 @@ DECLARE
   __editors TEXT[];
   __account TEXT;
   __linked  TEXT;
+  __keys    JSONB;
+  __held    BOOLEAN;
 BEGIN
   IF _op->>'method' = 'register_account' THEN
     __name := _op->'args'->>'name';
@@ -730,6 +766,18 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM lite_accounts WHERE name = __name) THEN
       RAISE EXCEPTION 'lite_account: link for unknown account %', __name;
     END IF;
+    -- the target's keys, inside the signed payload: only an account held by keys the
+    -- owner signed for can be bound (a relay or gateway that created the account with
+    -- other keys cannot reuse the signature)
+    __keys := _op->'args'->'keys';
+    IF jsonb_typeof(__keys) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'lite_account: link requires keys';
+    END IF;
+    __role := (SELECT r FROM unnest(ARRAY['owner', 'active', 'posting', 'memo']) AS r
+               WHERE jsonb_typeof(__keys->r) IS DISTINCT FROM 'string' LIMIT 1);
+    IF __role IS NOT NULL THEN
+      RAISE EXCEPTION 'lite_account: link requires keys.%', __role;
+    END IF;
     IF __account IS NULL OR NOT l1_account_exists(__account, _block_num) THEN
       RAISE EXCEPTION 'lite_account: link target % is not a Hive account', __account;
     END IF;
@@ -737,6 +785,13 @@ BEGIN
     SELECT linked_account INTO __linked FROM lite_accounts WHERE name = __name;
     IF __linked IS NOT NULL THEN
       RAISE EXCEPTION 'lite_account: % is already linked to %', __name, __linked;
+    END IF;
+    -- hive.l2_pubkey_to_bytea raises on a malformed key (=> rejected)
+    SELECT bool_and(l1_role_held_by_key(__account, r, hive.l2_pubkey_to_bytea(__keys->>r), _block_num))
+      INTO __held
+      FROM unnest(ARRAY['owner', 'active', 'posting', 'memo']) AS r;
+    IF NOT __held THEN
+      RAISE EXCEPTION 'lite_account: link target % is not held by the signed keys', __account;
     END IF;
     UPDATE lite_accounts SET linked_account = __account, linked_block = _block_num
       WHERE name = __name;
